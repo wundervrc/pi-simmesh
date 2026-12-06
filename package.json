@@ -1,0 +1,61 @@
+{
+  "name": "pi-simmesh",
+  "version": "0.1.0",
+  "description": "Discover and control iOS simulators and Android emulators across machines over Tailscale.",
+  "license": "MIT",
+  "author": "wundervrc",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wundervrc/pi-simmesh.git"
+  },
+  "homepage": "https://github.com/wundervrc/pi-simmesh#readme",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "mcp",
+    "tailscale",
+    "simulator",
+    "emulator",
+    "ios",
+    "android"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "pi-simmesh": "./dist/cli.js"
+  },
+  "pi": {
+    "extensions": ["./dist/extension.js"],
+    "skills": ["./skills"]
+  },
+  "files": [
+    "dist",
+    "skills",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "prepare": "node -e \"const fs=require('fs');if(fs.existsSync('src')&&!fs.existsSync('dist/cli.js')){require('child_process').execSync('npm run build',{stdio:'inherit'})}\"",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "agent-device": "^0.21.46",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

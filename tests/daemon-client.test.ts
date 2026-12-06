@@ -1,0 +1,623 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { SimmeshClient } from "../src/client.js";
+import { addPeer, loadConfig, saveConfig } from "../src/config.js";
+import { readDaemonState, SimmeshDaemon } from "../src/daemon.js";
+import type { DeviceInfo, NodeInfo, SecuritySettings, SourceClass } from "../src/types.js";
+
+interface Harness {
+  dir: string;
+  port: number;
+  daemon: SimmeshDaemon;
+  localSecret: string;
+  url(pathname: string): string;
+}
+
+interface HarnessOptions {
+  settings?: Partial<SecuritySettings>;
+  classify?: (reqUrl: string) => SourceClass;
+}
+
+async function createHarness(t: TestContext, options: HarnessOptions = {}): Promise<Harness> {
+  const dir = await mkdtemp(path.join(tmpdir(), "pi-simmesh-test-"));
+  const previousHome = process.env.SIMMESH_HOME;
+  process.env.SIMMESH_HOME = dir;
+
+  const config = await loadConfig();
+  await saveConfig(config);
+
+  const daemon = new SimmeshDaemon({
+    port: 0,
+    settings: options.settings,
+    sourceClassOverride: options.classify ? (req) => options.classify?.(req.url ?? "/") ?? "loopback" : undefined
+  });
+  const started = await daemon.start();
+  const port = started.port;
+  const state = await readDaemonState();
+  assert.ok(state?.localSecret, "daemon.json must contain a loopback local secret");
+  const localSecret = state.localSecret;
+
+  t.after(async () => {
+    await daemon.stop().catch(() => undefined);
+    if (previousHome === undefined) delete process.env.SIMMESH_HOME;
+    else process.env.SIMMESH_HOME = previousHome;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  return {
+    dir,
+    port,
+    daemon,
+    localSecret,
+    url: (pathname: string) => `http://127.0.0.1:${port}${pathname}`
+  };
+}
+
+async function request(
+  url: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    token?: string;
+    localSecret?: string;
+    headers?: Record<string, string>;
+    contentType?: string | null;
+  } = {}
+): Promise<{ status: number; body: unknown; text: string }> {
+  const headers: Record<string, string> = { ...options.headers };
+  if (options.body !== undefined && options.contentType !== null) {
+    headers["Content-Type"] = options.contentType ?? "application/json";
+  }
+  if (options.token) headers.Authorization = `Bearer ${options.token}`;
+  if (options.localSecret) headers["X-Simmesh-Local-Secret"] = options.localSecret;
+  const response = await fetch(url, {
+    method: options.method ?? (options.body === undefined ? "GET" : "POST"),
+    headers,
+    body: options.body === undefined ? undefined : JSON.stringify(options.body)
+  });
+  const text = await response.text();
+  let body: unknown = undefined;
+  if (text.trim()) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = text;
+    }
+  }
+  return { status: response.status, body, text };
+}
+
+async function generateCode(harness: Harness): Promise<string> {
+  const response = await request(harness.url("/api/v1/code/generate"), {
+    method: "POST",
+    localSecret: harness.localSecret
+  });
+  assert.equal(response.status, 200);
+  const body = response.body as { code?: string };
+  assert.match(body.code ?? "", /^\d{6}$/);
+  return body.code as string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  assert.equal(typeof value, "object");
+  assert.notEqual(value, null);
+  return value as Record<string, unknown>;
+}
+
+function mcpRequest(
+  port: number,
+  payload: unknown,
+  token?: string,
+  localSecret?: string
+): Promise<{ status: number; body: unknown }> {
+  return request(`http://127.0.0.1:${port}/mcp`, {
+    method: "POST",
+    body: payload,
+    token,
+    localSecret,
+    headers: { Accept: "application/json, text/event-stream" }
+  });
+}
+
+const initializePayload = {
+  jsonrpc: "2.0",
+  id: 1,
+  method: "initialize",
+  params: {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "pi-simmesh-tests", version: "1.0.0" }
+  }
+};
+
+const listToolsPayload = { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} };
+
+test("pairing with PIN rejects missing and wrong codes, accepts one use and locks out", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: true, requirePinOther: true },
+    classify: (reqUrl) => (reqUrl.startsWith("/api/v1/code/generate") ? "loopback" : "tailscale")
+  });
+
+  const info = await request(harness.url("/api/v1/info"));
+  assert.equal(info.status, 200);
+  const infoBody = asRecord(info.body);
+  assert.equal(infoBody.requirePin, true);
+  assert.equal(infoBody.sourceClass, "tailscale");
+  assert.equal(typeof infoBody.nodeId, "string");
+
+  const missing = await request(harness.url("/api/v1/pair"), { body: { peerName: "caller" } });
+  assert.equal(missing.status, 401);
+
+  const code = await generateCode(harness);
+  const wrong = await request(harness.url("/api/v1/pair"), { body: { peerName: "caller", code: "000000" } });
+  assert.equal(wrong.status, 401);
+
+  const accepted = await request(harness.url("/api/v1/pair"), { body: { peerName: "caller", code } });
+  assert.equal(accepted.status, 200);
+  const pairBody = asRecord(accepted.body);
+  assert.equal(pairBody.ok, true);
+  assert.match(String(pairBody.token), /^[a-f0-9]{64}$/);
+  assert.equal(typeof pairBody.nodeId, "string");
+  assert.equal(typeof pairBody.nodeName, "string");
+
+  const reused = await request(harness.url("/api/v1/pair"), { body: { peerName: "caller", code } });
+  assert.equal(reused.status, 401);
+
+  const lockoutCode = await generateCode(harness);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const failure = await request(harness.url("/api/v1/pair"), { body: { peerName: "caller", code: "999999" } });
+    assert.equal(failure.status, 401);
+  }
+  const fifth = await request(harness.url("/api/v1/pair"), { body: { peerName: "caller", code: "999999" } });
+  assert.equal(fifth.status, 401);
+  assert.match(String(asRecord(fifth.body).error), /Too many failed attempts/);
+
+  const afterLockout = await request(harness.url("/api/v1/pair"), { body: { peerName: "caller", code: lockoutCode } });
+  assert.equal(afterLockout.status, 401);
+});
+
+test("pairing without PIN works for Tailscale and for LAN when enabled", async (t) => {
+  const tailscaleHarness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: false, requirePinOther: true },
+    classify: () => "tailscale"
+  });
+  const noPin = await request(tailscaleHarness.url("/api/v1/pair"), { body: { peerName: "caller" } });
+  assert.equal(noPin.status, 200);
+  assert.match(String(asRecord(noPin.body).token), /^[a-f0-9]{64}$/);
+
+  const lanHarness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinTailscale: true, requirePinOther: false },
+    classify: () => "lan"
+  });
+  const lan = await request(lanHarness.url("/api/v1/pair"), { body: { peerName: "caller" } });
+  assert.equal(lan.status, 200);
+  assert.equal(asRecord(lan.body).ok, true);
+
+  const externalHarness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinOther: true },
+    classify: () => "external"
+  });
+  const external = await request(externalHarness.url("/api/v1/pair"), { body: { peerName: "caller" } });
+  assert.equal(external.status, 401);
+});
+
+test("tailscaleOnly enforces allowed source classes", async (t) => {
+  const lanBlocked = await createHarness(t, {
+    settings: { tailscaleOnly: true },
+    classify: () => "lan"
+  });
+  assert.equal((await request(lanBlocked.url("/api/v1/info"))).status, 403);
+  assert.equal((await request(lanBlocked.url("/api/v1/pair"), { body: { peerName: "x" } })).status, 403);
+
+  const externalBlocked = await createHarness(t, {
+    settings: { tailscaleOnly: true },
+    classify: () => "external"
+  });
+  assert.equal((await request(externalBlocked.url("/api/v1/info"))).status, 403);
+
+  const tailscaleAllowed = await createHarness(t, {
+    settings: { tailscaleOnly: true },
+    classify: () => "tailscale"
+  });
+  const info = await request(tailscaleAllowed.url("/api/v1/info"));
+  assert.equal(info.status, 200);
+  assert.equal(asRecord(info.body).sourceClass, "tailscale");
+
+  const lanAllowed = await createHarness(t, {
+    settings: { tailscaleOnly: false },
+    classify: () => "lan"
+  });
+  assert.equal((await request(lanAllowed.url("/api/v1/info"))).status, 200);
+
+  const adminBlocked = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinOther: false },
+    classify: () => "tailscale"
+  });
+  assert.equal((await request(adminBlocked.url("/api/v1/settings"), { body: { port: 48000 } })).status, 403);
+  assert.equal((await request(adminBlocked.url("/api/v1/shutdown"), { method: "POST" })).status, 403);
+});
+
+test("authenticated devices and upload reject anonymous callers", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinTailscale: false, requirePinOther: false },
+    classify: () => "tailscale"
+  });
+  const paired = await request(harness.url("/api/v1/pair"), { body: { peerName: "tester" } });
+  assert.equal(paired.status, 200);
+  const token = String(asRecord(paired.body).token);
+
+  assert.equal((await request(harness.url("/api/v1/devices"))).status, 401);
+  assert.equal((await request(harness.url("/api/v1/devices"), { token: "f".repeat(64) })).status, 401);
+  const devices = await request(harness.url("/api/v1/devices"), { token });
+  assert.equal(devices.status, 200);
+  const deviceBody = asRecord(devices.body);
+  assert.equal(Array.isArray(deviceBody.devices), true);
+
+  assert.equal((await request(harness.url("/api/v1/upload"), { body: { filename: "app.apk", dataBase64: "" } })).status, 401);
+
+  const contents = Buffer.from("fake apk bytes");
+  const upload = await request(harness.url("/api/v1/upload"), {
+    token,
+    body: { filename: "../../My App.apk", dataBase64: contents.toString("base64") }
+  });
+  assert.equal(upload.status, 200);
+  const uploadBody = asRecord(upload.body);
+  assert.equal(typeof uploadBody.uploadId, "string");
+  const uploadPath = String(uploadBody.path);
+  assert.equal(path.dirname(uploadPath), path.join(harness.dir, "uploads"));
+  assert.equal(path.basename(uploadPath).endsWith("My_App.apk"), true);
+  if (process.platform !== "win32") {
+    assert.equal((await stat(path.join(harness.dir, "uploads"))).mode & 0o777, 0o700);
+  }
+  assert.deepEqual(await readFile(uploadPath), contents);
+  if (process.platform !== "win32") {
+    assert.equal((await stat(uploadPath)).mode & 0o777, 0o600);
+  }
+  await rm(uploadPath, { force: true });
+
+  const invalid = await request(harness.url("/api/v1/upload"), {
+    token,
+    body: { filename: "bad.apk", dataBase64: "not base64!!" }
+  });
+  assert.equal(invalid.status, 400);
+
+  const config = await loadConfig();
+  assert.equal(config.inboundTokens.length, 1);
+  assert.equal(config.inboundTokens[0]?.tokenHash.includes(token), false);
+  const raw = await readFile(path.join(harness.dir, "config.json"), "utf8");
+  assert.equal(raw.includes(token), false);
+});
+
+test("loopback admin routes require the local secret and reject proxy headers", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true },
+    classify: () => "loopback"
+  });
+
+  assert.equal(
+    (await request(harness.url("/api/v1/code/generate"), { method: "POST" })).status,
+    401
+  );
+  assert.equal(
+    (await request(harness.url("/api/v1/settings"), { body: { port: 47111 } })).status,
+    401
+  );
+  assert.equal((await request(harness.url("/api/v1/peers"))).status, 401);
+  assert.equal(
+    (await request(harness.url("/api/v1/shutdown"), { method: "POST" })).status,
+    401
+  );
+
+  const forbiddenHeaders: Record<string, string>[] = [
+    { Origin: "http://evil.example" },
+    { "X-Forwarded-For": "203.0.113.9" },
+    { Forwarded: "for=203.0.113.9" },
+    { "X-Real-IP": "203.0.113.9" },
+    { "Tailscale-User-Login": "attacker@example.com" }
+  ];
+  for (const headers of forbiddenHeaders) {
+    const response = await request(harness.url("/api/v1/code/generate"), {
+      method: "POST",
+      localSecret: harness.localSecret,
+      headers
+    });
+    assert.equal(response.status, 403, JSON.stringify(headers));
+  }
+
+  const settings = await request(harness.url("/api/v1/settings"), {
+    localSecret: harness.localSecret,
+    body: { requirePinTailscale: false, port: 47111 }
+  });
+  assert.equal(settings.status, 200);
+  const body = asRecord(settings.body);
+  assert.equal(asRecord(body.settings).requirePinTailscale, false);
+  assert.equal(body.restartRequired, true);
+
+  const code = await request(harness.url("/api/v1/code/generate"), {
+    method: "POST",
+    localSecret: harness.localSecret
+  });
+  assert.equal(code.status, 200);
+  assert.match(String(asRecord(code.body).code), /^\d{6}$/);
+});
+
+test("JSON POST routes reject a missing Content-Type with 415", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinTailscale: false, requirePinOther: false },
+    classify: (reqUrl) => (reqUrl.startsWith("/api/v1/pair") ? "tailscale" : "loopback")
+  });
+
+  const pairWithoutType = await request(harness.url("/api/v1/pair"), {
+    body: { peerName: "no-type", peerNodeId: "no-type-node" },
+    contentType: null
+  });
+  assert.equal(pairWithoutType.status, 415);
+
+  const settingsWithoutType = await request(harness.url("/api/v1/settings"), {
+    localSecret: harness.localSecret,
+    body: { requirePinTailscale: false },
+    contentType: null
+  });
+  assert.equal(settingsWithoutType.status, 415);
+
+  const wrongType = await request(harness.url("/api/v1/settings"), {
+    localSecret: harness.localSecret,
+    body: { requirePinTailscale: false },
+    contentType: "text/plain"
+  });
+  assert.equal(wrongType.status, 415);
+
+  const pairWithType = await request(harness.url("/api/v1/pair"), {
+    body: { peerName: "typed", peerNodeId: "typed-node" }
+  });
+  assert.equal(pairWithType.status, 200);
+});
+
+test("pairing deduplicates by peerNodeId so equal display names do not evict", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: false, requirePinOther: true },
+    classify: () => "tailscale"
+  });
+
+  const first = await request(harness.url("/api/v1/pair"), {
+    body: { peerName: "studio-mac", peerNodeId: "node-alpha" }
+  });
+  assert.equal(first.status, 200);
+  assert.equal(typeof asRecord(first.body).peerNodeId, "string");
+
+  const second = await request(harness.url("/api/v1/pair"), {
+    body: { peerName: "studio-mac", peerNodeId: "node-beta" }
+  });
+  assert.equal(second.status, 200);
+  assert.match(String(asRecord(second.body).token), /^[a-f0-9]{64}$/);
+
+  let config = await loadConfig();
+  assert.equal(config.inboundTokens.length, 2);
+  assert.deepEqual(
+    config.inboundTokens.map((token) => token.peerNodeId).sort(),
+    ["node-alpha", "node-beta"]
+  );
+
+  // Re-pairing the same node refreshes its token without growing the list.
+  const again = await request(harness.url("/api/v1/pair"), {
+    body: { peerName: "studio-mac", peerNodeId: "node-alpha" }
+  });
+  assert.equal(again.status, 200);
+  config = await loadConfig();
+  assert.equal(config.inboundTokens.length, 2);
+
+  const client = new SimmeshClient();
+  await addPeer(config, {
+    id: "client-peer-a",
+    name: "same-name",
+    address: "127.0.0.1",
+    port: 1,
+    token: "a".repeat(64)
+  });
+  await addPeer(config, {
+    id: "client-peer-b",
+    name: "same-name",
+    address: "127.0.0.1",
+    port: 1,
+    token: "b".repeat(64)
+  });
+  const listed = await client.listPeers();
+  const names = listed.peers.map((peer) => peer.name).sort();
+  assert.deepEqual(names, ["same-name", "same-name-2"]);
+  assert.equal(new Set(listed.peers.map((peer) => peer.id)).size, 2);
+});
+
+test("inbound tokens can be revoked by peer name or id over loopback", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: false, requirePinOther: false },
+    classify: (reqUrl) =>
+      reqUrl.startsWith("/api/v1/tokens/revoke") ? "loopback" : "tailscale"
+  });
+
+  const first = await request(harness.url("/api/v1/pair"), {
+    body: { peerName: "alpha", peerNodeId: "alpha-node" }
+  });
+  const second = await request(harness.url("/api/v1/pair"), {
+    body: { peerName: "beta", peerNodeId: "beta-node" }
+  });
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  const alphaToken = String(asRecord(first.body).token);
+  const betaToken = String(asRecord(second.body).token);
+
+  assert.equal(
+    (await request(harness.url("/api/v1/devices"), { token: alphaToken })).status,
+    200
+  );
+
+  const revokeAlpha = await request(harness.url("/api/v1/tokens/revoke"), {
+    localSecret: harness.localSecret,
+    body: { peerName: "alpha" }
+  });
+  assert.equal(revokeAlpha.status, 200);
+  assert.equal(asRecord(revokeAlpha.body).revoked, 1);
+  assert.equal(
+    (await request(harness.url("/api/v1/devices"), { token: alphaToken })).status,
+    401
+  );
+
+  const config = await loadConfig();
+  const betaId = config.inboundTokens.find((token) => token.peerNodeId === "beta-node")?.id;
+  assert.ok(betaId);
+  const revokeBeta = await request(harness.url("/api/v1/tokens/revoke"), {
+    localSecret: harness.localSecret,
+    body: { id: betaId }
+  });
+  assert.equal(revokeBeta.status, 200);
+  assert.equal(asRecord(revokeBeta.body).revoked, 1);
+  assert.equal(
+    (await request(harness.url("/api/v1/devices"), { token: betaToken })).status,
+    401
+  );
+  assert.equal((await loadConfig()).inboundTokens.length, 0);
+});
+
+test("remote HTTP MCP is pinned to local and rejects appPath", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: false, requirePinOther: false },
+    classify: () => "tailscale"
+  });
+  const config = await loadConfig();
+  await addPeer(config, {
+    id: "shadow-peer-id",
+    name: "shadow-peer",
+    address: "127.0.0.1",
+    port: 1,
+    token: "c".repeat(64)
+  });
+
+  const initialized = await mcpRequest(harness.port, initializePayload);
+  assert.equal(initialized.status, 200);
+
+  const appPathCall = await mcpRequest(harness.port, {
+    jsonrpc: "2.0",
+    id: 10,
+    method: "tools/call",
+    params: {
+      name: "simmesh_run",
+      arguments: { command: "install", appPath: "/etc/hosts" }
+    }
+  });
+  assert.equal(appPathCall.status, 200);
+  const appPathResult = asRecord(asRecord(appPathCall.body).result);
+  assert.equal(appPathResult.isError, true);
+  const appPathText = (appPathResult.content as { text?: string }[])[0]?.text ?? "";
+  assert.match(appPathText, /appPath is not allowed/);
+
+  // A peer name that exists in this host's config must not be used as a pivot.
+  const pivotCall = await mcpRequest(harness.port, {
+    jsonrpc: "2.0",
+    id: 11,
+    method: "tools/call",
+    params: {
+      name: "simmesh_run",
+      arguments: { command: "logs", peer: "shadow-peer" }
+    }
+  });
+  assert.equal(pivotCall.status, 200);
+  const pivotResult = asRecord(asRecord(pivotCall.body).result);
+  const pivotText = (pivotResult.content as { text?: string }[])[0]?.text ?? "";
+  assert.equal(pivotText.includes("Cannot reach"), false);
+  assert.equal(pivotText.includes("No paired peer"), false);
+});
+
+test("Streamable HTTP MCP lists the lazy gateway tools", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinTailscale: false, requirePinOther: false },
+    classify: () => "tailscale"
+  });
+
+  const initialized = await mcpRequest(harness.port, initializePayload);
+  assert.equal(initialized.status, 200);
+  const initBody = asRecord(initialized.body);
+  assert.equal(asRecord(initBody.result).serverInfo !== undefined, true);
+
+  const listed = await mcpRequest(harness.port, listToolsPayload);
+  assert.equal(listed.status, 200);
+  const result = asRecord(asRecord(listed.body).result);
+  const tools = result.tools as { name: string }[];
+  const names = tools.map((tool) => tool.name).sort();
+  assert.deepEqual(names, ["simmesh_devices", "simmesh_peers", "simmesh_run", "simmesh_tools"]);
+
+  const catalog = await mcpRequest(harness.port, {
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "simmesh_tools", arguments: {} }
+  });
+  assert.equal(catalog.status, 200);
+  const catalogBody = asRecord(catalog.body);
+  const content = asRecord(catalogBody.result).content as { type: string; text?: string }[];
+  assert.equal(content[0]?.type, "text");
+  assert.match(content[0]?.text ?? "", /screenshot/);
+});
+
+test("MCP requires a bearer token when the PIN policy is on", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: true },
+    classify: (reqUrl) => (reqUrl.startsWith("/api/v1/code/generate") ? "loopback" : "tailscale")
+  });
+
+  const anonymous = await mcpRequest(harness.port, initializePayload);
+  assert.equal(anonymous.status, 401);
+
+  const code = await generateCode(harness);
+  const paired = await request(harness.url("/api/v1/pair"), { body: { peerName: "mcp-client", code } });
+  assert.equal(paired.status, 200);
+  const token = String(asRecord(paired.body).token);
+
+  const authorized = await mcpRequest(harness.port, listToolsPayload, token);
+  assert.equal(authorized.status, 200);
+  const tools = asRecord(asRecord(authorized.body).result).tools as { name: string }[];
+  assert.equal(tools.length, 4);
+});
+
+test("client pairs, aggregates devices, marks offline peers and unpairs", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinTailscale: true, requirePinOther: true },
+    classify: (reqUrl) => (reqUrl.startsWith("/api/v1/code/generate") ? "loopback" : "tailscale")
+  });
+
+  const code = await generateCode(harness);
+  const client = new SimmeshClient();
+  const paired = await client.pairWithPeer({ address: "127.0.0.1", port: harness.port, code });
+  assert.equal(paired.peer.address, "127.0.0.1");
+  assert.equal(paired.peer.port, harness.port);
+  assert.match(paired.peer.token, /^[a-f0-9]{64}$/);
+
+  const info: NodeInfo = await client.getPeerInfo("127.0.0.1", harness.port);
+  assert.equal(typeof info.nodeId, "string");
+  assert.equal(info.port, harness.port);
+
+  const devices = await client.listAllDevices();
+  assert.equal(devices.peers.length, 1);
+  assert.equal(devices.peers[0]?.online, true);
+  assert.equal(devices.all.every((device: DeviceInfo) => typeof device.hostPeer === "string"), true);
+
+  const config = await loadConfig();
+  await addPeer(config, {
+    id: "offline-peer",
+    name: "offline-peer",
+    address: "127.0.0.1",
+    port: 1,
+    token: "a".repeat(64)
+  });
+  const withOffline = await client.listAllDevices();
+  const offline = withOffline.peers.find((group) => group.peer === "offline-peer");
+  assert.ok(offline);
+  assert.equal(offline?.online, false);
+  assert.equal(withOffline.peers.find((group) => group.peer === paired.peer.name)?.online, true);
+
+  const removed = await client.unpairPeer(paired.peer.name);
+  assert.equal(removed.name, paired.peer.name);
+  const after = await loadConfig();
+  assert.equal(after.peers.some((peer) => peer.name === paired.peer.name), false);
+});

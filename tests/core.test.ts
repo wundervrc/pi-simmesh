@@ -1,0 +1,242 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  addInboundToken,
+  generateToken,
+  hashToken,
+  loadConfig,
+  revokeInboundToken,
+  verifyToken
+} from "../src/config.js";
+import {
+  buildDeviceSelectorArgs,
+  getAndroidSdkRoot,
+  resolveAgentDeviceEntry,
+  unsafeZipEntry
+} from "../src/device-driver.js";
+import { classifyIp } from "../src/network.js";
+import { PairingManager } from "../src/pairing.js";
+import {
+  buildLaunchAgentPlist,
+  buildSystemdUnit,
+  buildWindowsTaskCreateArgs,
+  launchAgentPlistPath,
+  systemdUnitPath
+} from "../src/service.js";
+import { DEFAULT_SECURITY_SETTINGS } from "../src/types.js";
+
+test("classifyIp recognizes loopback, Tailscale, LAN, and external sources", () => {
+  assert.equal(classifyIp("127.0.0.1"), "loopback");
+  assert.equal(classifyIp("::1"), "loopback");
+  assert.equal(classifyIp("::ffff:127.0.0.1"), "loopback");
+  assert.equal(classifyIp("100.64.0.1"), "tailscale");
+  assert.equal(classifyIp("100.127.255.254"), "tailscale");
+  assert.equal(classifyIp("::ffff:100.100.100.100"), "tailscale");
+  assert.equal(classifyIp("fd7a:115c:a1e0::1"), "tailscale");
+  assert.equal(classifyIp("10.1.2.3"), "lan");
+  assert.equal(classifyIp("172.16.0.1"), "lan");
+  assert.equal(classifyIp("192.168.1.20"), "lan");
+  assert.equal(classifyIp("fe80::1%en0"), "lan");
+  assert.equal(classifyIp("fd12:3456::1"), "lan");
+  assert.equal(classifyIp("8.8.8.8"), "external");
+  assert.equal(classifyIp("2001:db8::1"), "external");
+  assert.equal(classifyIp("not-an-ip"), "external");
+});
+
+test("tokens are hashed and compared safely", () => {
+  const token = generateToken();
+  assert.match(token, /^[a-f0-9]{64}$/);
+  const hash = hashToken(token);
+  assert.equal(hash.length, 64);
+  assert.equal(verifyToken(token, hash), true);
+  assert.equal(verifyToken(`${token}0`, hash), false);
+  assert.equal(verifyToken(token, "not-a-hash"), false);
+});
+
+test("config is atomic, private where supported, and stores only inbound hashes", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "pi-simmesh-config-"));
+  const previousHome = process.env.SIMMESH_HOME;
+  process.env.SIMMESH_HOME = directory;
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.SIMMESH_HOME;
+    else process.env.SIMMESH_HOME = previousHome;
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const config = await loadConfig();
+  assert.deepEqual(config.settings, DEFAULT_SECURITY_SETTINGS);
+  assert.equal(config.nodeName, hostname());
+  const token = generateToken();
+  await addInboundToken(config, { peerName: "peer-one", token, sourceClass: "tailscale" });
+  const contents = await readFile(path.join(directory, "config.json"), "utf8");
+  assert.equal(contents.includes(token), false);
+  assert.equal(contents.includes(hashToken(token)), true);
+  if (process.platform !== "win32") {
+    const mode = (await stat(path.join(directory, "config.json"))).mode & 0o777;
+    assert.equal(mode, 0o600);
+  }
+});
+
+test("pairing codes are single use and lock out after five failures", () => {
+  const manager = new PairingManager();
+  const { code, expiresAt } = manager.generateCode(60_000);
+  assert.match(code, /^\d{6}$/);
+  assert.equal(manager.getActiveCodeInfo().active, true);
+  assert.equal(manager.verifyAndConsumeCode("000000").ok, false);
+  assert.deepEqual(manager.verifyAndConsumeCode(code), { ok: true });
+  assert.equal(manager.getActiveCodeInfo().active, false);
+  assert.equal(manager.verifyAndConsumeCode(code).ok, false);
+
+  manager.generateCode(60_000);
+  for (let attempt = 0; attempt < 5; attempt += 1) manager.verifyAndConsumeCode("999999");
+  assert.equal(manager.getActiveCodeInfo().active, false);
+  assert.equal(manager.getActiveCodeInfo().expiresAt, undefined);
+  assert.ok(expiresAt > Date.now());
+});
+
+test("pairing PIN policy follows the source class", () => {
+  const manager = new PairingManager();
+  assert.equal(manager.requiresPin("loopback", DEFAULT_SECURITY_SETTINGS), false);
+  assert.equal(manager.requiresPin("tailscale", DEFAULT_SECURITY_SETTINGS), true);
+  assert.equal(manager.requiresPin("lan", DEFAULT_SECURITY_SETTINGS), true);
+  assert.equal(
+    manager.requiresPin("external", { ...DEFAULT_SECURITY_SETTINGS, requirePinOther: false }),
+    false
+  );
+});
+
+
+test("inbound tokens revoke by display name, id or peerNodeId", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "pi-simmesh-revoke-"));
+  const previousHome = process.env.SIMMESH_HOME;
+  process.env.SIMMESH_HOME = directory;
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.SIMMESH_HOME;
+    else process.env.SIMMESH_HOME = previousHome;
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const config = await loadConfig();
+  await addInboundToken(config, {
+    peerName: "alpha",
+    peerNodeId: "node-alpha",
+    token: generateToken(),
+    sourceClass: "tailscale"
+  });
+  await addInboundToken(config, {
+    peerName: "beta",
+    token: generateToken(),
+    sourceClass: "tailscale"
+  });
+  await addInboundToken(config, {
+    peerName: "gamma",
+    peerNodeId: "node-gamma",
+    token: generateToken(),
+    sourceClass: "tailscale"
+  });
+
+  assert.equal(await revokeInboundToken(config, "alpha"), 1);
+  assert.equal(await revokeInboundToken(config, "node-gamma"), 1);
+  const betaId = config.inboundTokens[0]?.id;
+  assert.ok(betaId);
+  assert.equal(await revokeInboundToken(config, betaId), 1);
+  assert.equal(config.inboundTokens.length, 0);
+  assert.equal((await loadConfig()).inboundTokens.length, 0);
+});
+
+test("zip entry inspection rejects absolute and traversal paths", () => {
+  assert.equal(unsafeZipEntry(["Payload/My.app/Info.plist", "Payload/"]), null);
+  assert.equal(unsafeZipEntry(["Payload/../evil.app/Info.plist"]), "Payload/../evil.app/Info.plist");
+  assert.equal(unsafeZipEntry(["../evil"]), "../evil");
+  assert.equal(unsafeZipEntry(["/etc/passwd"]), "/etc/passwd");
+  assert.equal(unsafeZipEntry(["C:\\Windows\\system32\\evil.dll"]), "C:\\Windows\\system32\\evil.dll");
+  assert.equal(unsafeZipEntry(["Payload\\..\\evil"]), "Payload\\..\\evil");
+});
+
+test("device selectors map UDIDs, ADB serials and names to the right agent-device flag", () => {
+  const udid = "12345678-1234-1234-1234-123456789abc";
+  assert.deepEqual(buildDeviceSelectorArgs("ios", udid), ["--udid", udid]);
+  assert.deepEqual(buildDeviceSelectorArgs("ios", udid.toUpperCase()), ["--udid", udid.toUpperCase()]);
+  assert.deepEqual(buildDeviceSelectorArgs("tvos", udid), ["--udid", udid]);
+  assert.deepEqual(buildDeviceSelectorArgs("ios", "iPhone 15 Pro"), ["--device", "iPhone 15 Pro"]);
+  assert.deepEqual(buildDeviceSelectorArgs("android", "emulator-5554"), ["--serial", "emulator-5554"]);
+  assert.deepEqual(buildDeviceSelectorArgs("android", "192.168.1.20:5555"), ["--serial", "192.168.1.20:5555"]);
+  assert.deepEqual(buildDeviceSelectorArgs("android", "R58M123ABC"), ["--serial", "R58M123ABC"]);
+  assert.deepEqual(buildDeviceSelectorArgs("android-tv", "emulator-5556"), ["--serial", "emulator-5556"]);
+  assert.deepEqual(buildDeviceSelectorArgs("android", "Pixel 7 API 34"), ["--device", "Pixel 7 API 34"]);
+  assert.deepEqual(buildDeviceSelectorArgs(undefined, "Pixel 7 API 34"), ["--device", "Pixel 7 API 34"]);
+  assert.deepEqual(buildDeviceSelectorArgs("ios", undefined), []);
+  assert.deepEqual(buildDeviceSelectorArgs("android", "   "), []);
+});
+
+test("agent-device resolves to a JavaScript entry file, never a shell shim", async () => {
+  const entry = await resolveAgentDeviceEntry();
+  assert.equal(path.isAbsolute(entry), true);
+  assert.equal(entry.toLowerCase().endsWith(".cmd"), false);
+  assert.equal(entry.toLowerCase().endsWith(".exe"), false);
+  assert.match(path.basename(entry), /\.(mjs|cjs|js)$/);
+});
+
+test("background service manifests include restart policy, logs and PATH", () => {
+  const options = {
+    execPath: "/opt/node/bin/node",
+    cliPath: "/opt/pi-simmesh/dist/cli.js",
+    homeDir: "/home/tester",
+    envPath: "/usr/bin:/bin",
+    androidSdkRoot: "/home/tester/Android/Sdk"
+  };
+
+  const unit = buildSystemdUnit(options);
+  assert.match(unit, /ExecStart=\/opt\/node\/bin\/node \/opt\/pi-simmesh\/dist\/cli\.js daemon/);
+  assert.match(unit, /Restart=on-failure/);
+  assert.match(unit, /RestartSec=3/);
+  assert.ok(unit.includes("/opt/node/bin"));
+  assert.ok(unit.includes("/home/tester/Android/Sdk/platform-tools"));
+  assert.equal(systemdUnitPath("/home/tester"), path.join("/home/tester", ".config", "systemd", "user", "pi-simmesh.service"));
+
+  const plist = buildLaunchAgentPlist(options);
+  assert.ok(plist.includes("<string>io.wundervrc.pi-simmesh</string>"));
+  assert.ok(plist.includes("<key>RunAtLoad</key>"));
+  assert.ok(plist.includes("<key>KeepAlive</key>"));
+  assert.ok(plist.includes("/home/tester/.simmesh/daemon.log"));
+  assert.ok(plist.includes("/opt/homebrew/bin"));
+  assert.ok(plist.includes("/usr/local/bin"));
+  assert.ok(plist.includes("/opt/pi-simmesh/dist/cli.js"));
+  assert.equal(
+    launchAgentPlistPath("/home/tester"),
+    path.join("/home/tester", "Library", "LaunchAgents", "io.wundervrc.pi-simmesh.plist")
+  );
+
+  const task = buildWindowsTaskCreateArgs(options);
+  assert.ok(task.includes("/TN"));
+  assert.ok(task.includes("pi-simmesh"));
+  assert.ok(task.includes("ONLOGON"));
+  assert.ok(task.includes("LIMITED"));
+  const command = task[task.indexOf("/TR") + 1] ?? "";
+  assert.ok(command.includes("/opt/pi-simmesh/dist/cli.js"));
+  assert.ok(command.endsWith(" daemon"));
+}); 
+
+test("Android SDK detection ignores stale roots without platform-tools or emulator", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "pi-simmesh-android-"));
+  const stale = path.join(directory, "stale-sdk");
+  await mkdir(stale, { recursive: true });
+  const previousHome = process.env.ANDROID_HOME;
+  const previousRoot = process.env.ANDROID_SDK_ROOT;
+  process.env.ANDROID_HOME = stale;
+  process.env.ANDROID_SDK_ROOT = "";
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.ANDROID_HOME;
+    else process.env.ANDROID_HOME = previousHome;
+    if (previousRoot === undefined) delete process.env.ANDROID_SDK_ROOT;
+    else process.env.ANDROID_SDK_ROOT = previousRoot;
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  assert.notEqual(getAndroidSdkRoot(), path.resolve(stale));
+  await mkdir(path.join(stale, "platform-tools"), { recursive: true });
+  assert.equal(getAndroidSdkRoot(), path.resolve(stale));
+});

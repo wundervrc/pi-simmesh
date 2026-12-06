@@ -1,0 +1,880 @@
+import { spawn } from "node:child_process";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { closeSync, existsSync, openSync } from "node:fs";
+import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { SIMMESH_COMMAND_CATALOG } from "./catalog.js";
+import {
+  addInboundToken,
+  generateToken,
+  getConfigDir,
+  loadConfig,
+  revokeInboundToken,
+  updateSettings,
+  verifyToken
+} from "./config.js";
+import { listLocalDevices, runAgentDeviceCommand } from "./device-driver.js";
+import type { HttpMcpHandler } from "./mcp-server.js";
+import { classifyIp, getLocalTailscaleIp, isSourceAllowed } from "./network.js";
+import { PairingManager } from "./pairing.js";
+import type {
+  DaemonState,
+  ExecRequest,
+  NodeInfo,
+  SecuritySettings,
+  SimmeshConfig,
+  SourceClass,
+  UploadResponse
+} from "./types.js";
+import { getPackageVersion } from "./version.js";
+
+const MAX_UPLOAD_BYTES = 250 * 1024 * 1024;
+const UPLOAD_BODY_LIMIT = Math.ceil((MAX_UPLOAD_BYTES * 4) / 3) + 1024 * 1024;
+const EXEC_BODY_LIMIT = 48 * 1024 * 1024;
+const SMALL_BODY_LIMIT = 1024 * 1024;
+const MCP_BODY_LIMIT = 64 * 1024 * 1024;
+const DEFAULT_PAIR_PORT_TIMEOUT_MS = 1500;
+const UPLOAD_MAX_AGE_MS = 60 * 60_000;
+const UPLOAD_DIR_MODE = 0o700;
+
+const LOOPBACK_FORBIDDEN_HEADERS = new Set([
+  "origin",
+  "x-forwarded-for",
+  "forwarded",
+  "x-real-ip"
+]);
+
+const REMOTE_EXEC_COMMANDS = new Set([
+  ...SIMMESH_COMMAND_CATALOG.map((entry) => entry.command.toLowerCase()),
+  "boot",
+  "install"
+]);
+
+export function getUploadsDir(): string {
+  return path.join(getConfigDir(), "uploads");
+}
+
+class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) throw new HttpError(400, "Expected a JSON object body");
+  return value;
+}
+
+function stringValue(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function sanitizePeerName(value: unknown): string {
+  const raw = stringValue(value, "peer")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim()
+    .slice(0, 80);
+  return raw || "peer";
+}
+
+function sanitizeFilename(value: unknown): string {
+  const raw = stringValue(value).replace(/\\/g, "/");
+  const base = path.basename(raw).replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  const safe = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "");
+  return safe || "upload.bin";
+}
+
+function decodeBase64(value: string): Buffer {
+  const cleaned = value.replace(/\s+/g, "");
+  if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+    throw new HttpError(400, "dataBase64 must be valid base64");
+  }
+  return Buffer.from(cleaned, "base64");
+}
+
+function readBearerToken(req: http.IncomingMessage): string | null {
+  const header = req.headers.authorization;
+  if (typeof header !== "string") return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  return match?.[1] ?? null;
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  if (res.writableEnded) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store"
+  });
+  res.end(body);
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export interface SimmeshDaemonOptions {
+  /** Requested port. Use 0 in tests to bind an ephemeral port. */
+  port?: number;
+  config?: SimmeshConfig;
+  settings?: Partial<SecuritySettings>;
+  /** Test seam for source classification. Production uses the socket address. */
+  sourceClassOverride?: SourceClass | ((req: http.IncomingMessage) => SourceClass);
+  log?: (message: string) => void;
+}
+
+export interface DaemonStartResult {
+  port: number;
+  tailscaleIp: string | null;
+  addresses: string[];
+}
+
+export interface EnsureDaemonResult {
+  running: boolean;
+  started: boolean;
+  info?: NodeInfo;
+  error?: string;
+}
+
+export function getDaemonStatePath(): string {
+  return path.join(getConfigDir(), "daemon.json");
+}
+
+function parseDaemonState(value: unknown): DaemonState | null {
+  if (!isRecord(value)) return null;
+  const pid = value.pid;
+  const port = value.port;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return null;
+  if (typeof port !== "number" || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  let tailscaleIp: string | null = null;
+  if (typeof value.tailscaleIp === "string" && value.tailscaleIp.trim()) tailscaleIp = value.tailscaleIp.trim();
+  const localSecret =
+    typeof value.localSecret === "string" && /^[a-f0-9]{64}$/i.test(value.localSecret)
+      ? value.localSecret
+      : undefined;
+  const parsed: DaemonState = {
+    pid,
+    port,
+    startedAt: typeof value.startedAt === "string" ? value.startedAt : new Date().toISOString(),
+    tailscaleIp
+  };
+  if (localSecret) parsed.localSecret = localSecret;
+  return parsed;
+}
+
+export async function readDaemonState(): Promise<DaemonState | null> {
+  let contents: string;
+  try {
+    contents = await readFile(getDaemonStatePath(), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    return parseDaemonState(JSON.parse(contents));
+  } catch {
+    return null;
+  }
+}
+
+export async function writeDaemonState(state: DaemonState): Promise<void> {
+  const directory = getConfigDir();
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const file = getDaemonStatePath();
+  await writeFile(file, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  if (process.platform !== "win32") await chmod(file, 0o600).catch(() => undefined);
+}
+
+async function sweepUploads(maxAgeMs = UPLOAD_MAX_AGE_MS): Promise<void> {
+  const directory = getUploadsDir();
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - maxAgeMs;
+  await Promise.all(
+    entries
+      .filter((entry) => entry.isFile())
+      .map(async (entry) => {
+        const file = path.join(directory, entry.name);
+        try {
+          const info = await stat(file);
+          if (info.mtimeMs < cutoff) await rm(file, { force: true });
+        } catch {
+          // Best-effort cleanup; a file may disappear while we sweep.
+        }
+      })
+  );
+}
+
+export async function clearDaemonState(): Promise<void> {
+  await rm(getDaemonStatePath(), { force: true }).catch(() => undefined);
+}
+
+export async function probeDaemonInfo(port: number, timeoutMs = 800): Promise<NodeInfo | null> {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/v1/info`, {
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!response.ok) return null;
+    const value: unknown = await response.json();
+    if (!isRecord(value) || typeof value.nodeId !== "string" || typeof value.nodeName !== "string") return null;
+    return value as unknown as NodeInfo;
+  } catch {
+    return null;
+  }
+}
+
+export class SimmeshDaemon {
+  private readonly options: SimmeshDaemonOptions;
+  private readonly pairing = new PairingManager();
+  private config: SimmeshConfig | null = null;
+  private servers: http.Server[] = [];
+  private tailscaleIp: string | null = null;
+  private port = 0;
+  private stateWritten = false;
+  private localSecret: string | null = null;
+  private mcpHandler: HttpMcpHandler | null = null;
+
+  constructor(options: SimmeshDaemonOptions = {}) {
+    this.options = options;
+  }
+
+  get isRunning(): boolean {
+    return this.servers.length > 0;
+  }
+
+  get listeningPort(): number {
+    return this.port;
+  }
+
+  get localTailscaleIp(): string | null {
+    return this.tailscaleIp;
+  }
+
+  private log(message: string): void {
+    this.options.log?.(`[pi-simmesh] ${message}`);
+  }
+
+  async start(): Promise<DaemonStartResult> {
+    if (this.servers.length > 0) throw new Error("Simmesh daemon is already running");
+
+    const config = this.options.config ?? (await loadConfig());
+    this.config = this.options.settings
+      ? await updateSettings(config, { ...config.settings, ...this.options.settings })
+      : config;
+
+    const requestedPort = this.options.port ?? this.config.settings.port;
+    if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
+      throw new RangeError("port must be an integer between 0 and 65535");
+    }
+
+    this.localSecret = randomBytes(32).toString("hex");
+    await sweepUploads().catch(() => undefined);
+    this.tailscaleIp = await getLocalTailscaleIp();
+    try {
+      if (this.config.settings.tailscaleOnly) {
+        const loopback = await this.listen("127.0.0.1", requestedPort);
+        this.servers.push(loopback);
+        this.port = (loopback.address() as AddressInfo).port;
+        if (this.tailscaleIp && this.tailscaleIp !== "127.0.0.1") {
+          try {
+            this.servers.push(await this.listen(this.tailscaleIp, this.port));
+          } catch (error) {
+            this.log(`Could not bind ${this.tailscaleIp}: ${(error as Error).message}`);
+          }
+        } else {
+          this.log(`No Tailscale IP detected yet; listening on loopback only (port ${this.port}).`);
+        }
+      } else {
+        const all = await this.listen("0.0.0.0", requestedPort);
+        this.servers.push(all);
+        this.port = (all.address() as AddressInfo).port;
+      }
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
+
+    const state: DaemonState = {
+      pid: process.pid,
+      port: this.port,
+      startedAt: new Date().toISOString(),
+      tailscaleIp: this.tailscaleIp,
+      ...(this.localSecret ? { localSecret: this.localSecret } : {})
+    };
+    try {
+      await writeDaemonState(state);
+      this.stateWritten = true;
+    } catch (error) {
+      this.log(`Could not write daemon state: ${(error as Error).message}`);
+    }
+
+    const addresses = this.servers.map((server) => {
+      const address = server.address() as AddressInfo;
+      return `${address.address}:${address.port}`;
+    });
+    return { port: this.port, tailscaleIp: this.tailscaleIp, addresses };
+  }
+
+  async stop(): Promise<void> {
+    const servers = this.servers;
+    this.servers = [];
+    await Promise.all(
+      servers.map(
+        (server) =>
+          new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections();
+          })
+      )
+    );
+    if (this.stateWritten) {
+      const state = await readDaemonState().catch(() => null);
+      if (state?.pid === process.pid) await clearDaemonState();
+      this.stateWritten = false;
+    }
+  }
+
+  private listen(host: string, port: number): Promise<http.Server> {
+    return new Promise((resolve, reject) => {
+      const server = http.createServer((req, res) => {
+        void this.handle(req, res);
+      });
+      server.requestTimeout = 15 * 60_000;
+      server.headersTimeout = 60_000;
+      server.keepAliveTimeout = 5_000;
+      server.once("error", reject);
+      server.listen(port, host, () => {
+        server.off("error", reject);
+        server.on("error", (error) => this.log(`HTTP server error: ${error.message}`));
+        resolve(server);
+      });
+    });
+  }
+
+  private resolveSourceClass(req: http.IncomingMessage): SourceClass {
+    const override = this.options.sourceClassOverride;
+    if (typeof override === "function") return override(req);
+    if (override) return override;
+    return classifyIp(req.socket.remoteAddress ?? "");
+  }
+
+  private hasValidLocalSecret(req: http.IncomingMessage): boolean {
+    const header = req.headers["x-simmesh-local-secret"];
+    if (typeof header !== "string" || !this.localSecret) return false;
+    const provided = Buffer.from(header, "utf8");
+    const expected = Buffer.from(this.localSecret, "utf8");
+    return provided.length === expected.length && timingSafeEqual(provided, expected);
+  }
+
+  private hasValidBearer(req: http.IncomingMessage): boolean {
+    const token = readBearerToken(req);
+    if (!token || !this.config) return false;
+    return this.config.inboundTokens.some((record) => verifyToken(token, record.tokenHash));
+  }
+
+  private authorizeLoopback(req: http.IncomingMessage): void {
+    if (this.hasValidLocalSecret(req) || this.hasValidBearer(req)) return;
+    throw new HttpError(401, "X-Simmesh-Local-Secret or a valid bearer token is required");
+  }
+
+  private authorizeProtected(req: http.IncomingMessage, sourceClass: SourceClass): void {
+    if (sourceClass === "loopback") {
+      this.authorizeLoopback(req);
+      return;
+    }
+    if (!this.hasValidBearer(req)) {
+      throw new HttpError(401, "A valid bearer token is required");
+    }
+  }
+
+  private authorizeMcp(req: http.IncomingMessage, sourceClass: SourceClass): boolean {
+    if (sourceClass === "loopback") return this.hasValidLocalSecret(req) || this.hasValidBearer(req);
+    if (this.hasValidBearer(req)) return true;
+    if (!this.config) return false;
+    return !this.pairing.requiresPin(sourceClass, this.config.settings);
+  }
+
+  private rejectProxyHeaders(req: http.IncomingMessage, sourceClass: SourceClass): void {
+    if (sourceClass !== "loopback") return;
+    for (const rawName of Object.keys(req.headers)) {
+      const name = rawName.toLowerCase();
+      if (LOOPBACK_FORBIDDEN_HEADERS.has(name) || name.startsWith("tailscale-user-")) {
+        throw new HttpError(403, `Loopback requests must not carry the ${name} header`);
+      }
+    }
+  }
+
+  private requireJsonContentType(req: http.IncomingMessage): void {
+    const header = req.headers["content-type"];
+    const mediaType = typeof header === "string" ? header.split(";")[0]?.trim().toLowerCase() : "";
+    if (mediaType !== "application/json") {
+      throw new HttpError(415, "Content-Type: application/json is required");
+    }
+  }
+
+  private async readJson(req: http.IncomingMessage, limit: number): Promise<unknown> {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+      total += buffer.length;
+      if (total > limit) throw new HttpError(413, "Request body is too large");
+      chunks.push(buffer);
+    }
+    if (chunks.length === 0) return undefined;
+    const text = Buffer.concat(chunks).toString("utf8").trim();
+    if (!text) return undefined;
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new HttpError(400, "Request body is not valid JSON");
+    }
+  }
+
+  private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const method = (req.method ?? "GET").toUpperCase();
+    let pathname = "/";
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      pathname = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
+    } catch {
+      sendJson(res, 400, { ok: false, error: "Invalid request URL" });
+      return;
+    }
+
+    const sourceClass = this.resolveSourceClass(req);
+    if (!this.config || !isSourceAllowed(sourceClass, this.config.settings)) {
+      sendJson(res, 403, { ok: false, error: `Source ${sourceClass} is not allowed by current settings` });
+      return;
+    }
+
+    try {
+      this.rejectProxyHeaders(req, sourceClass);
+
+      if (method === "GET" && pathname === "/api/v1/info") {
+        sendJson(res, 200, await this.buildInfo(sourceClass));
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/pair") {
+        this.requireJsonContentType(req);
+        await this.handlePair(req, res, sourceClass);
+        return;
+      }
+      if (pathname === "/mcp") {
+        if (!this.authorizeMcp(req, sourceClass)) {
+          throw new HttpError(401, "A valid bearer token is required");
+        }
+        if (method !== "POST" && method !== "GET" && method !== "DELETE") {
+          throw new HttpError(405, "Method not allowed");
+        }
+        if (method === "POST") this.requireJsonContentType(req);
+        const body = method === "POST" ? await this.readJson(req, MCP_BODY_LIMIT) : undefined;
+        if (method === "POST" && body === undefined) throw new HttpError(400, "Missing JSON-RPC body");
+        await this.handleMcp(req, res, body);
+        return;
+      }
+
+      if (pathname === "/api/v1/code/generate") {
+        this.requireLoopback(sourceClass);
+        this.authorizeLoopback(req);
+        if (method !== "POST") throw new HttpError(405, "Method not allowed");
+        const active = this.pairing.generateCode();
+        sendJson(res, 200, active);
+        return;
+      }
+      if (pathname === "/api/v1/settings") {
+        this.requireLoopback(sourceClass);
+        this.authorizeLoopback(req);
+        if (method !== "POST") throw new HttpError(405, "Method not allowed");
+        this.requireJsonContentType(req);
+        await this.handleSettings(req, res);
+        return;
+      }
+      if (pathname === "/api/v1/peers") {
+        this.requireLoopback(sourceClass);
+        this.authorizeLoopback(req);
+        if (method !== "GET") throw new HttpError(405, "Method not allowed");
+        sendJson(res, 200, {
+          nodeId: this.config.nodeId,
+          nodeName: this.config.nodeName,
+          peers: this.config.peers.map(({ token: _token, ...peer }) => peer)
+        });
+        return;
+      }
+      if (pathname === "/api/v1/tokens/revoke") {
+        this.requireLoopback(sourceClass);
+        this.authorizeLoopback(req);
+        if (method !== "POST") throw new HttpError(405, "Method not allowed");
+        this.requireJsonContentType(req);
+        await this.handleRevoke(req, res);
+        return;
+      }
+      if (pathname === "/api/v1/shutdown") {
+        this.requireLoopback(sourceClass);
+        this.authorizeLoopback(req);
+        if (method !== "POST") throw new HttpError(405, "Method not allowed");
+        sendJson(res, 200, { ok: true });
+        setTimeout(() => {
+          void this.stop().catch(() => undefined);
+        }, 25);
+        return;
+      }
+
+      this.authorizeProtected(req, sourceClass);
+
+      if (pathname === "/api/v1/devices" && method === "GET") {
+        const devices = await listLocalDevices();
+        sendJson(res, 200, {
+          ok: true,
+          nodeId: this.config.nodeId,
+          nodeName: this.config.nodeName,
+          devices
+        });
+        return;
+      }
+      if (pathname === "/api/v1/exec" && method === "POST") {
+        this.requireJsonContentType(req);
+        const body = asRecord(await this.readJson(req, EXEC_BODY_LIMIT));
+        if (typeof body.command !== "string" || !body.command.trim()) {
+          throw new HttpError(400, "command is required");
+        }
+        const request = { ...body } as unknown as ExecRequest;
+        const installing = request.command.trim().toLowerCase() === "install";
+        if (installing && !request.artifactPath && typeof request.appPath === "string") {
+          request.artifactPath = request.appPath;
+        }
+        const remote = sourceClass !== "loopback";
+        let uploadedArtifact: string | null = null;
+        if (remote) {
+          this.enforceRemoteExecPolicy(request);
+          if (installing && request.artifactPath) {
+            uploadedArtifact = this.resolveUploadPath(request.artifactPath);
+          }
+        }
+        try {
+          const result = await runAgentDeviceCommand(request);
+          sendJson(res, 200, result);
+        } finally {
+          if (uploadedArtifact) await rm(uploadedArtifact, { force: true }).catch(() => undefined);
+        }
+        return;
+      }
+      if (pathname === "/api/v1/upload" && method === "POST") {
+        this.requireJsonContentType(req);
+        await this.handleUpload(req, res);
+        return;
+      }
+
+      throw new HttpError(404, "Not found");
+    } catch (error) {
+      if (error instanceof HttpError) {
+        if (error.status === 401) {
+          res.setHeader("WWW-Authenticate", 'Bearer realm="pi-simmesh"');
+        }
+        if (error.status === 413) res.setHeader("Connection", "close");
+        sendJson(res, error.status, { ok: false, error: error.message });
+        return;
+      }
+      this.log(`Request failed: ${(error as Error).message}`);
+      sendJson(res, 500, { ok: false, error: "Internal server error" });
+    }
+  }
+
+  private requireLoopback(sourceClass: SourceClass): void {
+    if (sourceClass !== "loopback") {
+      throw new HttpError(403, "This route is available from loopback only");
+    }
+  }
+
+  private async refreshConfig(): Promise<SimmeshConfig> {
+    const config = await loadConfig();
+    this.config = config;
+    return config;
+  }
+
+  private resolveUploadPath(value: string): string {
+    const uploadsDir = path.resolve(getUploadsDir());
+    const resolved = path.resolve(value);
+    const relative = path.relative(uploadsDir, resolved);
+    if (
+      !relative ||
+      relative === ".." ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative)
+    ) {
+      throw new HttpError(400, "artifactPath must resolve inside the private uploads directory");
+    }
+    return resolved;
+  }
+
+  private enforceRemoteExecPolicy(request: ExecRequest): void {
+    const command = request.command.trim().toLowerCase();
+    if (!REMOTE_EXEC_COMMANDS.has(command)) {
+      throw new HttpError(403, `command ${request.command} is not allowed for remote callers`);
+    }
+    for (const field of ["device", "session"] as const) {
+      const value = request[field];
+      if (typeof value === "string" && value.startsWith("-")) {
+        throw new HttpError(400, `${field} must not start with "-"`);
+      }
+    }
+    if (request.artifactPath !== undefined) {
+      if (typeof request.artifactPath !== "string") {
+        throw new HttpError(400, "artifactPath must be a string");
+      }
+      this.resolveUploadPath(request.artifactPath);
+    }
+  }
+
+  private async buildInfo(sourceClass: SourceClass): Promise<NodeInfo> {
+    const config = this.config;
+    if (!config) throw new HttpError(500, "Daemon is not ready");
+    return {
+      nodeId: config.nodeId,
+      nodeName: config.nodeName,
+      os: process.platform,
+      arch: process.arch,
+      version: await getPackageVersion(),
+      port: this.port,
+      tailscaleIp: this.tailscaleIp,
+      requirePin: this.pairing.requiresPin(sourceClass, config.settings),
+      sourceClass
+    };
+  }
+
+  private async handlePair(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    sourceClass: SourceClass
+  ): Promise<void> {
+    const config = await this.refreshConfig();
+    const body = asRecord(await this.readJson(req, SMALL_BODY_LIMIT));
+    const peerName = sanitizePeerName(body.peerName);
+    const peerNodeId = stringValue(body.peerNodeId).trim().slice(0, 128);
+    const code = typeof body.code === "string" ? body.code.trim() : "";
+
+    if (this.pairing.requiresPin(sourceClass, config.settings)) {
+      if (!code) throw new HttpError(401, "A pairing code is required for this source");
+      const verified = this.pairing.verifyAndConsumeCode(code);
+      if (!verified.ok) throw new HttpError(401, verified.error ?? "Invalid pairing code");
+    }
+
+    const token = generateToken();
+    // Deduplicate by stable node identity so two hosts with the same display
+    // name never evict each other. Legacy callers without a node id fall back
+    // to the display name.
+    config.inboundTokens = config.inboundTokens.filter((record) =>
+      peerNodeId ? record.peerNodeId !== peerNodeId : record.peerName !== peerName
+    );
+    await addInboundToken(config, {
+      peerName,
+      ...(peerNodeId ? { peerNodeId } : {}),
+      token,
+      sourceClass
+    });
+    sendJson(res, 200, {
+      ok: true,
+      token,
+      nodeId: config.nodeId,
+      peerNodeId: config.nodeId,
+      nodeName: config.nodeName,
+      os: process.platform
+    });
+  }
+
+  private async handleSettings(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const config = await this.refreshConfig();
+    const body = asRecord(await this.readJson(req, SMALL_BODY_LIMIT));
+    const source = isRecord(body.settings) ? body.settings : body;
+    const patch: Partial<SecuritySettings> = {};
+    for (const key of ["tailscaleOnly", "requirePinTailscale", "requirePinOther", "autoStartDaemon"] as const) {
+      if (source[key] !== undefined) {
+        if (typeof source[key] !== "boolean") throw new HttpError(400, `${key} must be a boolean`);
+        patch[key] = source[key] as boolean;
+      }
+    }
+    if (source.port !== undefined) {
+      if (typeof source.port !== "number" || !Number.isInteger(source.port) || source.port < 1 || source.port > 65535) {
+        throw new HttpError(400, "port must be an integer between 1 and 65535");
+      }
+      patch.port = source.port;
+    }
+
+    const before = { ...config.settings };
+    await updateSettings(config, patch);
+    const restartRequired =
+      before.port !== config.settings.port || before.tailscaleOnly !== config.settings.tailscaleOnly;
+    sendJson(res, 200, { settings: config.settings, restartRequired });
+  }
+
+  private async handleRevoke(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const body = asRecord(await this.readJson(req, SMALL_BODY_LIMIT));
+    const key = stringValue(body.peerName).trim() || stringValue(body.id).trim();
+    if (!key) throw new HttpError(400, "peerName or id is required");
+    const config = await this.refreshConfig();
+    const revoked = await revokeInboundToken(config, key);
+    sendJson(res, 200, { ok: true, revoked });
+  }
+
+  private async handleUpload(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const body = asRecord(await this.readJson(req, UPLOAD_BODY_LIMIT));
+    if (typeof body.dataBase64 !== "string") {
+      throw new HttpError(400, "dataBase64 is required");
+    }
+    const filename = sanitizeFilename(body.filename);
+    const data = decodeBase64(body.dataBase64);
+    if (data.length > MAX_UPLOAD_BYTES) {
+      throw new HttpError(413, "Upload exceeds the 250 MB limit");
+    }
+
+    const uploadId = randomUUID();
+    const directory = getUploadsDir();
+    await mkdir(directory, { recursive: true, mode: UPLOAD_DIR_MODE });
+    if (process.platform !== "win32") await chmod(directory, UPLOAD_DIR_MODE).catch(() => undefined);
+    const target = path.join(directory, `${uploadId}-${filename}`);
+    await writeFile(target, data, { mode: 0o600 });
+    const payload: UploadResponse = { uploadId, path: target };
+    sendJson(res, 200, payload);
+  }
+
+  private async handleMcp(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    body: unknown
+  ): Promise<void> {
+    this.mcpHandler ??= (await import("./mcp-server.js")).createHttpMcpHandler();
+    await this.mcpHandler(req, res, body);
+  }
+}
+
+const ensurePromises = new Map<number, Promise<EnsureDaemonResult>>();
+
+export async function ensureLocalDaemon(options: { port?: number; waitMs?: number } = {}): Promise<EnsureDaemonResult> {
+  const port = options.port ?? (await loadConfig()).settings.port;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    return { running: false, started: false, error: `Invalid daemon port: ${String(port)}` };
+  }
+  const existing = await probeDaemonInfo(port, 600);
+  if (existing) return { running: true, started: false, info: existing };
+
+  const pending = ensurePromises.get(port);
+  if (pending) return pending;
+
+  const promise = (async (): Promise<EnsureDaemonResult> => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const compiled = path.join(here, "cli.js");
+    const source = path.join(here, "cli.ts");
+    const args = ["daemon", "--port", String(port)];
+    let command: string;
+    let commandArgs: string[];
+    if (existsSync(compiled)) {
+      command = process.execPath;
+      commandArgs = [compiled, ...args];
+    } else if (existsSync(source)) {
+      command = process.execPath;
+      commandArgs = ["--import", "tsx", source, ...args];
+    } else {
+      return { running: false, started: false, error: "Cannot locate the pi-simmesh CLI entry point" };
+    }
+
+    let spawnError: string | undefined;
+    let logFd: number | undefined;
+    try {
+      try {
+        await mkdir(getConfigDir(), { recursive: true, mode: 0o700 });
+        logFd = openSync(path.join(getConfigDir(), "daemon.log"), "a", 0o600);
+      } catch {
+        logFd = undefined;
+      }
+      const child = spawn(command, commandArgs, {
+        detached: true,
+        stdio: ["ignore", "ignore", logFd ?? "ignore"],
+        windowsHide: true,
+        env: { ...process.env, SIMMESH_HOME: getConfigDir() }
+      });
+      child.once("error", (error) => {
+        spawnError = error.message;
+      });
+      child.unref();
+    } catch (error) {
+      return { running: false, started: false, error: (error as Error).message };
+    } finally {
+      if (logFd !== undefined) closeSync(logFd);
+    }
+
+    const deadline = Date.now() + (options.waitMs ?? 6000);
+    while (Date.now() < deadline) {
+      const info = await probeDaemonInfo(port, 400);
+      if (info) return { running: true, started: true, info };
+      if (spawnError) return { running: false, started: false, error: spawnError };
+      await delay(100);
+    }
+    return {
+      running: false,
+      started: true,
+      error: `Daemon did not become healthy on port ${port}`
+    };
+  })();
+
+  ensurePromises.set(port, promise);
+  try {
+    return await promise;
+  } finally {
+    ensurePromises.delete(port);
+  }
+}
+
+export async function stopLocalDaemon(options: { port?: number } = {}): Promise<{ stopped: boolean; port: number }> {
+  const state = await readDaemonState();
+  const configured = await loadConfig().catch(() => null);
+  const port = options.port ?? state?.port ?? configured?.settings.port ?? 0;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return { stopped: false, port };
+
+  let stopped = false;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/v1/shutdown`, {
+      method: "POST",
+      headers: state?.localSecret ? { "X-Simmesh-Local-Secret": state.localSecret } : {},
+      signal: AbortSignal.timeout(DEFAULT_PAIR_PORT_TIMEOUT_MS)
+    });
+    stopped = response.ok;
+  } catch {
+    stopped = false;
+  }
+
+  if (!stopped && state?.pid && state.pid !== process.pid) {
+    try {
+      process.kill(state.pid, "SIGTERM");
+      stopped = true;
+    } catch {
+      stopped = false;
+    }
+  }
+
+  if (stopped) {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      if (!(await probeDaemonInfo(port, 200))) break;
+      await delay(100);
+    }
+    await clearDaemonState();
+  }
+  return { stopped, port };
+}

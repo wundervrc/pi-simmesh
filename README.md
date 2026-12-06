@@ -92,6 +92,10 @@ The extension registers one compact tool named `simmesh`. It supports these acti
 
 pi-simmesh never calls `pi.registerMcpServer`, so it works alongside `pi-mcp-adapter`.
 
+### Terminal screenshot previews
+
+Screenshots always go to the model as PNG images, whatever terminal you use. Inline previews were verified in **Kitty** during testing. Pi also renders them inline in Ghostty, WezTerm, Warp and iTerm2 (untested here), and falls back to a text placeholder on other terminals such as Windows Terminal, Alacritty, VS Code or tmux. To force a protocol or turn previews off, set `PI_IMAGE_PROTOCOL=kitty|iterm2|none`.
+
 ## Security
 
 Defaults:

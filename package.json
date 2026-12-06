@@ -6,7 +6,7 @@
   "author": "wundervrc",
   "repository": {
     "type": "git",
-    "url": "https://github.com/wundervrc/pi-simmesh.git"
+    "url": "git+https://github.com/wundervrc/pi-simmesh.git"
   },
   "homepage": "https://github.com/wundervrc/pi-simmesh#readme",
   "type": "module",
@@ -24,7 +24,7 @@
     "node": ">=22"
   },
   "bin": {
-    "pi-simmesh": "./dist/cli.js"
+    "pi-simmesh": "dist/cli.js"
   },
   "pi": {
     "extensions": ["./dist/extension.js"],

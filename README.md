@@ -68,6 +68,7 @@ Then ask the agent to use the `simmesh` tool or run:
 | `/simmesh-settings` | Toggle security options, change the port, manage the background service or restart the daemon |
 | `/simmesh-service [install\|uninstall\|status]` | Install, uninstall or inspect the always-on background service |
 | `/simmesh-unpair [name]` | Remove a paired peer |
+| `/simmesh-doctor` (or `/simmesh doctor`) | One-shot health check with short, actionable fixes |
 
 ## Pi tool
 
@@ -91,9 +92,12 @@ Defaults:
 
 - Tailscale-only mode is on. LAN and external clients receive HTTP 403.
 - A pairing PIN is required for Tailscale, LAN and external clients.
-- Loopback admin routes require the per-process `X-Simmesh-Local-Secret` value written to `daemon.json`, or a valid paired bearer token. Loopback is never implicitly trusted.
-- Loopback requests carrying `Origin`, `X-Forwarded-For`, `Forwarded`, `X-Real-IP` or any `Tailscale-User-*` header are rejected with HTTP 403 to block CSRF, DNS rebinding and proxy bypass.
-- JSON POST routes require `Content-Type: application/json` and return HTTP 415 otherwise.
+- Every data route (`/api/v1/devices`, `/api/v1/exec`, `/api/v1/upload`) requires `Authorization: Bearer <token>`. Being on loopback is never enough by itself.
+- Admin routes (`/api/v1/settings`, `/api/v1/code/generate`, `/api/v1/tokens/revoke`, `/api/v1/shutdown`) and loopback pairing require the per-process `X-Simmesh-Local-Secret` value written to `daemon.json`. A paired bearer token is deliberately rejected there, and the secret is only sent to the local daemon's own port, never to arbitrary loopback ports such as SSH tunnels.
+- Any request carrying an `Origin` header is rejected with HTTP 403, from loopback or remote, which closes DNS rebinding even when pairing PINs are turned off.
+- Loopback requests carrying `X-Forwarded-For`, `Forwarded`, `X-Real-IP` or any `Tailscale-User-*` header are rejected with HTTP 403 to block CSRF and proxy bypass.
+- Anonymous access is opt-in and limited to `/api/v1/pair` and `/mcp` for the source class whose PIN requirement is off. Everything else needs a bearer token.
+- JSON POST routes require `Content-Type: application/json` and return HTTP 415 otherwise. Uploads also accept `application/octet-stream` with `X-Simmesh-Filename`.
 - Inbound tokens are stored as SHA-256 hashes and compared in constant time. Revoke them with `pi-simmesh revoke <peer>` or `POST /api/v1/tokens/revoke`.
 - `config.json` and `daemon.json` are private to the current user on POSIX systems.
 
@@ -119,7 +123,7 @@ pi-simmesh mcp
 
 Point any MCP client at that command. The server exposes `simmesh_peers`, `simmesh_devices`, `simmesh_tools` and `simmesh_run`.
 
-The daemon also serves Streamable HTTP MCP at `/mcp` on the configured port. A paired peer sends `Authorization: Bearer <token>`. When the PIN requirement for the source class is off, an allowed source may call `/mcp` without a token.
+The daemon also serves Streamable HTTP MCP at `/mcp` on the configured port. A paired peer sends `Authorization: Bearer <token>`. When the PIN requirement for the source class is off, an allowed source may call `/mcp` without a token. That endpoint is pinned to `local`: it lists only this host, ignores any `peer` argument and applies the same remote exec policy as `/api/v1/exec`.
 
 ```bash
 pi-simmesh daemon --port 47110
@@ -139,9 +143,11 @@ The same actions are available from `/simmesh-service`, from `/simmesh service` 
 
 Linux writes a systemd user unit to `~/.config/systemd/user/pi-simmesh.service` and enables it. macOS writes a LaunchAgent to `~/Library/LaunchAgents/io.wundervrc.pi-simmesh.plist` and loads it for the current user. Windows creates a per-user logon Scheduled Task named `pi-simmesh`. The service runs the current Node binary with `dist/cli.js daemon`. Linux and macOS restart it on failure.
 
-Admin routes for code generation, settings, peers, token revocation and shutdown only accept loopback clients and need the local secret. Remote calls to `/api/v1/devices`, `/api/v1/exec`, `/api/v1/upload` and `/mcp` need a bearer token unless the current PIN policy allows anonymous access.
+Admin routes for code generation, settings, token revocation and shutdown only accept loopback clients and need `X-Simmesh-Local-Secret`. `/api/v1/peers` stays loopback-only and accepts the local secret or a paired bearer token. `/api/v1/devices`, `/api/v1/exec` and `/api/v1/upload` always need a bearer token.
 
-Remote `/api/v1/exec` callers are limited to the `simmesh` command catalog plus `boot` and `install`. Device and session values may not start with `-`, and `artifactPath` must resolve inside the private uploads directory observed by the daemon. The daemon HTTP `/mcp` endpoint always forces `peer: "local"` and rejects `appPath`, so a remote MCP caller cannot pivot through this host to another peer or install a local path.
+Remote `/api/v1/exec` callers are limited to the `simmesh` command catalog plus `boot` and `install`. `platform` must be a known platform, `device` and `session` may not start with `-`, `args` may not start with `-` except `-i` and `--settle`, `appPath` is rejected, and filesystem paths in `args` plus `artifactPath` must point at uploaded artifacts inside the private uploads directory. The same policy is enforced by the daemon HTTP `/mcp` endpoint, which always forces `peer: "local"`, so a remote MCP caller cannot pivot through this host to another peer or install a local path.
+
+Uploads are streamed to disk. A `.apk` or `.ipa` is sent as `Content-Type: application/octet-stream` with `X-Simmesh-Filename`, so a large artifact never sits in memory; the JSON `{ filename, dataBase64 }` form still works. A sweep removes stale uploads every 15 minutes.
 
 ## CLI
 
@@ -149,6 +155,7 @@ Remote `/api/v1/exec` callers are limited to the `simmesh` command catalog plus 
 pi-simmesh daemon [--port <p>]
 pi-simmesh daemon-stop
 pi-simmesh mcp
+pi-simmesh doctor
 pi-simmesh service [install|uninstall|status]
 pi-simmesh status
 pi-simmesh devices [--peer <name>]
@@ -160,6 +167,8 @@ pi-simmesh settings [--tailscale-only on|off] [--pin-tailscale on|off] [--pin-ot
 ```
 
 `daemon` runs in the foreground. The extension starts a detached daemon when `/simmesh-code` runs or when Pi starts with auto-start enabled.
+
+`pi-simmesh doctor` checks Node 22+, the Tailscale CLI and IP, daemon reachability, Xcode/`simctl` on macOS, the Android SDK (`adb`, `emulator`, AVDs), agent-device resolution and the background service, then prints a one-line fix for anything that fails.
 
 ## Files
 
@@ -175,7 +184,7 @@ Set `SIMMESH_HOME` to use a different config directory.
 - macOS supports iOS and tvOS simulators through `xcrun simctl` and Android emulators through `adb`.
 - Linux supports Android emulators and devices. iOS simulators need macOS.
 - Windows supports Android emulators and devices. Use Tailscale for Windows if you pair from a Windows host.
-- Screenshots are PNG on every platform. Uploads are capped at 250 MB.
+- Screenshots are PNG on every platform. On macOS, PNGs above 400 KB are resized to 1280px with `sips` when available; pass `--raw` in `args` to keep the original. Uploads are capped at 250 MB.
 - The background service uses systemd on Linux, launchd on macOS and a per-user Scheduled Task on Windows.
 
 ## Development

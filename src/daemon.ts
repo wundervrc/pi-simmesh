@@ -1,12 +1,11 @@
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { closeSync, existsSync, openSync } from "node:fs";
+import { closeSync, createWriteStream, existsSync, openSync } from "node:fs";
 import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { SIMMESH_COMMAND_CATALOG } from "./catalog.js";
 import {
   addInboundToken,
   generateToken,
@@ -17,11 +16,13 @@ import {
   verifyToken
 } from "./config.js";
 import { listLocalDevices, runAgentDeviceCommand } from "./device-driver.js";
+import { enforceRemoteExecPolicy } from "./exec-policy.js";
 import type { HttpMcpHandler } from "./mcp-server.js";
 import { classifyIp, getLocalTailscaleIp, isSourceAllowed } from "./network.js";
 import { PairingManager } from "./pairing.js";
 import type {
   DaemonState,
+  DeviceInfo,
   ExecRequest,
   NodeInfo,
   SecuritySettings,
@@ -40,18 +41,10 @@ const DEFAULT_PAIR_PORT_TIMEOUT_MS = 1500;
 const UPLOAD_MAX_AGE_MS = 60 * 60_000;
 const UPLOAD_DIR_MODE = 0o700;
 
-const LOOPBACK_FORBIDDEN_HEADERS = new Set([
-  "origin",
-  "x-forwarded-for",
-  "forwarded",
-  "x-real-ip"
-]);
+const LOOPBACK_FORBIDDEN_HEADERS = new Set(["x-forwarded-for", "forwarded", "x-real-ip"]);
 
-const REMOTE_EXEC_COMMANDS = new Set([
-  ...SIMMESH_COMMAND_CATALOG.map((entry) => entry.command.toLowerCase()),
-  "boot",
-  "install"
-]);
+const UPLOAD_SWEEP_INTERVAL_MS = 15 * 60_000;
+const DEVICE_CACHE_TTL_MS = 2000;
 
 export function getUploadsDir(): string {
   return path.join(getConfigDir(), "uploads");
@@ -221,6 +214,19 @@ async function sweepUploads(maxAgeMs = UPLOAD_MAX_AGE_MS): Promise<void> {
   );
 }
 
+let deviceCache: { expiresAt: number; devices: DeviceInfo[] } | null = null;
+
+/**
+ * Discovery shells out to simctl, adb and emulator. A short cache keeps the
+ * peer list responsive when devices are listed several times in a row.
+ */
+export async function listCachedDevices(options: { fresh?: boolean } = {}): Promise<DeviceInfo[]> {
+  if (!options.fresh && deviceCache && deviceCache.expiresAt > Date.now()) return deviceCache.devices;
+  const devices = await listLocalDevices();
+  deviceCache = { expiresAt: Date.now() + DEVICE_CACHE_TTL_MS, devices };
+  return devices;
+}
+
 export async function clearDaemonState(): Promise<void> {
   await rm(getDaemonStatePath(), { force: true }).catch(() => undefined);
 }
@@ -247,9 +253,13 @@ export class SimmeshDaemon {
   private servers: http.Server[] = [];
   private tailscaleIp: string | null = null;
   private port = 0;
+  /** Port this process actually bound, used to report restartRequired accurately. */
+  private boundPort = 0;
+  private boundTailscaleOnly = true;
   private stateWritten = false;
   private localSecret: string | null = null;
   private mcpHandler: HttpMcpHandler | null = null;
+  private sweepTimer: NodeJS.Timeout | null = null;
 
   constructor(options: SimmeshDaemonOptions = {}) {
     this.options = options;
@@ -285,7 +295,9 @@ export class SimmeshDaemon {
     }
 
     this.localSecret = randomBytes(32).toString("hex");
+    this.boundTailscaleOnly = this.config.settings.tailscaleOnly;
     await sweepUploads().catch(() => undefined);
+    this.startUploadSweep();
     this.tailscaleIp = await getLocalTailscaleIp();
     try {
       if (this.config.settings.tailscaleOnly) {
@@ -311,6 +323,7 @@ export class SimmeshDaemon {
       throw error;
     }
 
+    this.boundPort = this.port;
     const state: DaemonState = {
       pid: process.pid,
       port: this.port,
@@ -333,6 +346,10 @@ export class SimmeshDaemon {
   }
 
   async stop(): Promise<void> {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
     const servers = this.servers;
     this.servers = [];
     await Promise.all(
@@ -349,6 +366,16 @@ export class SimmeshDaemon {
       if (state?.pid === process.pid) await clearDaemonState();
       this.stateWritten = false;
     }
+  }
+
+  /** Periodic upload cleanup; unref() keeps it from holding the process open. */
+  private startUploadSweep(): void {
+    if (this.sweepTimer) return;
+    const timer = setInterval(() => {
+      void sweepUploads().catch(() => undefined);
+    }, UPLOAD_SWEEP_INTERVAL_MS);
+    timer.unref();
+    this.sweepTimer = timer;
   }
 
   private listen(host: string, port: number): Promise<http.Server> {
@@ -389,6 +416,19 @@ export class SimmeshDaemon {
     return this.config.inboundTokens.some((record) => verifyToken(token, record.tokenHash));
   }
 
+  /**
+   * Admin routes (settings, pairing codes, token revocation, shutdown) are only
+   * reachable from loopback and only accept the per-process local secret. A
+   * paired bearer token is deliberately not enough: it must never unlock the
+   * host's own administration surface.
+   */
+  private authorizeLocalAdmin(req: http.IncomingMessage, sourceClass: SourceClass): void {
+    this.requireLoopback(sourceClass);
+    if (!this.hasValidLocalSecret(req)) {
+      throw new HttpError(401, "X-Simmesh-Local-Secret is required");
+    }
+  }
+
   private authorizeLoopback(req: http.IncomingMessage): void {
     if (this.hasValidLocalSecret(req) || this.hasValidBearer(req)) return;
     throw new HttpError(401, "X-Simmesh-Local-Secret or a valid bearer token is required");
@@ -412,6 +452,11 @@ export class SimmeshDaemon {
   }
 
   private rejectProxyHeaders(req: http.IncomingMessage, sourceClass: SourceClass): void {
+    // Browsers always attach Origin to cross-origin requests. Rejecting it for
+    // every source closes DNS rebinding regardless of the PIN settings.
+    if (req.headers.origin !== undefined) {
+      throw new HttpError(403, "Requests carrying an Origin header are rejected");
+    }
     if (sourceClass !== "loopback") return;
     for (const rawName of Object.keys(req.headers)) {
       const name = rawName.toLowerCase();
@@ -474,6 +519,9 @@ export class SimmeshDaemon {
         return;
       }
       if (method === "POST" && pathname === "/api/v1/pair") {
+        // Loopback callers are the host's own CLI/extension and must prove they
+        // read the per-process secret from daemon.json.
+        if (sourceClass === "loopback") this.authorizeLocalAdmin(req, sourceClass);
         this.requireJsonContentType(req);
         await this.handlePair(req, res, sourceClass);
         return;
@@ -493,16 +541,14 @@ export class SimmeshDaemon {
       }
 
       if (pathname === "/api/v1/code/generate") {
-        this.requireLoopback(sourceClass);
-        this.authorizeLoopback(req);
+        this.authorizeLocalAdmin(req, sourceClass);
         if (method !== "POST") throw new HttpError(405, "Method not allowed");
         const active = this.pairing.generateCode();
         sendJson(res, 200, active);
         return;
       }
       if (pathname === "/api/v1/settings") {
-        this.requireLoopback(sourceClass);
-        this.authorizeLoopback(req);
+        this.authorizeLocalAdmin(req, sourceClass);
         if (method !== "POST") throw new HttpError(405, "Method not allowed");
         this.requireJsonContentType(req);
         await this.handleSettings(req, res);
@@ -520,16 +566,14 @@ export class SimmeshDaemon {
         return;
       }
       if (pathname === "/api/v1/tokens/revoke") {
-        this.requireLoopback(sourceClass);
-        this.authorizeLoopback(req);
+        this.authorizeLocalAdmin(req, sourceClass);
         if (method !== "POST") throw new HttpError(405, "Method not allowed");
         this.requireJsonContentType(req);
         await this.handleRevoke(req, res);
         return;
       }
       if (pathname === "/api/v1/shutdown") {
-        this.requireLoopback(sourceClass);
-        this.authorizeLoopback(req);
+        this.authorizeLocalAdmin(req, sourceClass);
         if (method !== "POST") throw new HttpError(405, "Method not allowed");
         sendJson(res, 200, { ok: true });
         setTimeout(() => {
@@ -541,7 +585,8 @@ export class SimmeshDaemon {
       this.authorizeProtected(req, sourceClass);
 
       if (pathname === "/api/v1/devices" && method === "GET") {
-        const devices = await listLocalDevices();
+        const fresh = new URL(req.url ?? "/", "http://localhost").searchParams.get("fresh") === "1";
+        const devices = await listCachedDevices({ fresh });
         sendJson(res, 200, {
           ok: true,
           nodeId: this.config.nodeId,
@@ -565,8 +610,8 @@ export class SimmeshDaemon {
         let uploadedArtifact: string | null = null;
         if (remote) {
           this.enforceRemoteExecPolicy(request);
-          if (installing && request.artifactPath) {
-            uploadedArtifact = this.resolveUploadPath(request.artifactPath);
+          if (installing && typeof request.artifactPath === "string") {
+            uploadedArtifact = path.resolve(request.artifactPath);
           }
         }
         try {
@@ -578,7 +623,6 @@ export class SimmeshDaemon {
         return;
       }
       if (pathname === "/api/v1/upload" && method === "POST") {
-        this.requireJsonContentType(req);
         await this.handleUpload(req, res);
         return;
       }
@@ -610,37 +654,13 @@ export class SimmeshDaemon {
     return config;
   }
 
-  private resolveUploadPath(value: string): string {
-    const uploadsDir = path.resolve(getUploadsDir());
-    const resolved = path.resolve(value);
-    const relative = path.relative(uploadsDir, resolved);
-    if (
-      !relative ||
-      relative === ".." ||
-      relative.startsWith(`..${path.sep}`) ||
-      path.isAbsolute(relative)
-    ) {
-      throw new HttpError(400, "artifactPath must resolve inside the private uploads directory");
-    }
-    return resolved;
-  }
-
+  /** Same policy the daemon HTTP MCP endpoint applies to remote callers. */
   private enforceRemoteExecPolicy(request: ExecRequest): void {
-    const command = request.command.trim().toLowerCase();
-    if (!REMOTE_EXEC_COMMANDS.has(command)) {
-      throw new HttpError(403, `command ${request.command} is not allowed for remote callers`);
-    }
-    for (const field of ["device", "session"] as const) {
-      const value = request[field];
-      if (typeof value === "string" && value.startsWith("-")) {
-        throw new HttpError(400, `${field} must not start with "-"`);
-      }
-    }
-    if (request.artifactPath !== undefined) {
-      if (typeof request.artifactPath !== "string") {
-        throw new HttpError(400, "artifactPath must be a string");
-      }
-      this.resolveUploadPath(request.artifactPath);
+    try {
+      enforceRemoteExecPolicy(request, getUploadsDir());
+    } catch (error) {
+      const status = (error as { status?: unknown }).status;
+      throw new HttpError(typeof status === "number" ? status : 400, (error as Error).message);
     }
   }
 
@@ -720,8 +740,11 @@ export class SimmeshDaemon {
 
     const before = { ...config.settings };
     await updateSettings(config, patch);
+    // Compare against the binding this process actually has, not the file it
+    // just wrote. Otherwise changing port twice reports the wrong answer.
     const restartRequired =
-      before.port !== config.settings.port || before.tailscaleOnly !== config.settings.tailscaleOnly;
+      config.settings.port !== (this.boundPort || before.port) ||
+      config.settings.tailscaleOnly !== this.boundTailscaleOnly;
     sendJson(res, 200, { settings: config.settings, restartRequired });
   }
 
@@ -734,7 +757,97 @@ export class SimmeshDaemon {
     sendJson(res, 200, { ok: true, revoked });
   }
 
+  private mediaType(req: http.IncomingMessage): string {
+    const header = req.headers["content-type"];
+    return typeof header === "string" ? (header.split(";")[0]?.trim().toLowerCase() ?? "") : "";
+  }
+
+  private async prepareUploadTarget(filename: string): Promise<{ uploadId: string; target: string }> {
+    const uploadId = randomUUID();
+    const directory = getUploadsDir();
+    await mkdir(directory, { recursive: true, mode: UPLOAD_DIR_MODE });
+    if (process.platform !== "win32") await chmod(directory, UPLOAD_DIR_MODE).catch(() => undefined);
+    return { uploadId, target: path.join(directory, `${uploadId}-${filename}`) };
+  }
+
+  /**
+   * Raw-body upload used for large .apk/.ipa files. The body is streamed to
+   * disk with a byte counter so a multi-gigabyte artifact never sits in RAM.
+   */
+  private async streamUpload(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const filename = sanitizeFilename(req.headers["x-simmesh-filename"]);
+    const { uploadId, target } = await this.prepareUploadTarget(filename);
+    const declared = Number(req.headers["content-length"] ?? Number.NaN);
+    if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
+      throw new HttpError(413, "Upload exceeds the 250 MB limit");
+    }
+
+    let received = 0;
+    let tooLarge = false;
+    let failure: string | null = null;
+    const out = createWriteStream(target, { mode: 0o600, flags: "wx" });
+    // Keep a listener attached so an asynchronous disk error can never crash
+    // the daemon as an unhandled "error" event.
+    out.on("error", (error: Error) => {
+      failure = failure ?? error.message;
+    });
+    try {
+      for await (const chunk of req) {
+        if (failure) break;
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+        received += buffer.length;
+        if (received > MAX_UPLOAD_BYTES) {
+          tooLarge = true;
+          break;
+        }
+        if (!out.write(buffer)) {
+          await new Promise<void>((resolve, reject) => {
+            const onDrain = (): void => {
+              out.off("error", onError);
+              resolve();
+            };
+            const onError = (error: Error): void => {
+              out.off("drain", onDrain);
+              reject(error);
+            };
+            out.once("drain", onDrain);
+            out.once("error", onError);
+          });
+        }
+      }
+      if (!failure) {
+        await new Promise<void>((resolve) => {
+          out.end(() => resolve());
+        });
+      }
+      if (out.errored && !failure) failure = out.errored.message;
+    } catch (error) {
+      failure = failure ?? (error as Error).message;
+    } finally {
+      out.destroy();
+    }
+
+    if (tooLarge || failure) {
+      await rm(target, { force: true }).catch(() => undefined);
+      if (tooLarge) throw new HttpError(413, "Upload exceeds the 250 MB limit");
+      throw new HttpError(400, `Upload failed: ${failure ?? "stream closed early"}`);
+    }
+    if (received === 0) {
+      await rm(target, { force: true }).catch(() => undefined);
+      throw new HttpError(400, "Upload body is empty");
+    }
+
+    const payload: UploadResponse = { uploadId, path: target };
+    sendJson(res, 200, payload);
+  }
+
   private async handleUpload(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const mediaType = this.mediaType(req);
+    if (mediaType === "application/octet-stream") {
+      await this.streamUpload(req, res);
+      return;
+    }
+    this.requireJsonContentType(req);
     const body = asRecord(await this.readJson(req, UPLOAD_BODY_LIMIT));
     if (typeof body.dataBase64 !== "string") {
       throw new HttpError(400, "dataBase64 is required");
@@ -744,12 +857,7 @@ export class SimmeshDaemon {
     if (data.length > MAX_UPLOAD_BYTES) {
       throw new HttpError(413, "Upload exceeds the 250 MB limit");
     }
-
-    const uploadId = randomUUID();
-    const directory = getUploadsDir();
-    await mkdir(directory, { recursive: true, mode: UPLOAD_DIR_MODE });
-    if (process.platform !== "win32") await chmod(directory, UPLOAD_DIR_MODE).catch(() => undefined);
-    const target = path.join(directory, `${uploadId}-${filename}`);
+    const { uploadId, target } = await this.prepareUploadTarget(filename);
     await writeFile(target, data, { mode: 0o600 });
     const payload: UploadResponse = { uploadId, path: target };
     sendJson(res, 200, payload);

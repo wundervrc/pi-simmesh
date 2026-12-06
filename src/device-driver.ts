@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -97,7 +97,18 @@ export function getAndroidSdkRoot(): string | null {
   return null;
 }
 
-export function getAndroidEnv(): NodeJS.ProcessEnv {
+const RESOLVE_CACHE_TTL_MS = 30_000;
+let enrichedEnv: { value: NodeJS.ProcessEnv; expiresAt: number } | null = null;
+
+/** Cached, PATH-enriched environment for adb/emulator child processes. */
+export function buildEnrichedEnv(): NodeJS.ProcessEnv {
+  if (enrichedEnv && enrichedEnv.expiresAt > Date.now()) return { ...enrichedEnv.value };
+  const value = computeAndroidEnv();
+  enrichedEnv = { value, expiresAt: Date.now() + RESOLVE_CACHE_TTL_MS };
+  return { ...value };
+}
+
+function computeAndroidEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   const sdkRoot = getAndroidSdkRoot();
   if (!sdkRoot) return env;
@@ -122,7 +133,7 @@ function androidToolPath(tool: "adb" | "emulator"): string {
   return process.platform === "win32" ? `${tool}.exe` : tool;
 }
 
-let agentDeviceEntryPromise: Promise<string> | null = null;
+let agentDeviceEntry: { value: Promise<string>; expiresAt: number } | null = null;
 
 async function walkUpForPackageJson(start: string): Promise<string | null> {
   let directory = start;
@@ -178,7 +189,8 @@ async function locateAgentDevicePackageJson(): Promise<string> {
  * same on Linux, macOS and Windows.
  */
 export function resolveAgentDeviceEntry(): Promise<string> {
-  agentDeviceEntryPromise ??= (async (): Promise<string> => {
+  if (agentDeviceEntry && agentDeviceEntry.expiresAt > Date.now()) return agentDeviceEntry.value;
+  const value = (async (): Promise<string> => {
     const packageJsonPath = await locateAgentDevicePackageJson();
     const contents = await readFile(packageJsonPath, "utf8");
     const parsed: unknown = JSON.parse(contents);
@@ -198,7 +210,13 @@ export function resolveAgentDeviceEntry(): Promise<string> {
     if (!bin) throw new Error("agent-device does not declare a bin entry");
     return path.resolve(path.dirname(packageJsonPath), bin);
   })();
-  return agentDeviceEntryPromise;
+  // A short TTL means an npm upgrade is picked up without a restart while a
+  // burst of commands still avoids repeated package.json lookups.
+  agentDeviceEntry = { value, expiresAt: Date.now() + RESOLVE_CACHE_TTL_MS };
+  value.catch(() => {
+    if (agentDeviceEntry?.value === value) agentDeviceEntry = null;
+  });
+  return value;
 }
 
 interface AgentDeviceError {
@@ -253,7 +271,7 @@ function parseJsonOutput(stdout: string): unknown | undefined {
   }
 }
 
-function buildResponse(command: string, result: CommandResult): ExecResponse {
+function buildResponse(command: string, result: CommandResult, effectiveTimeoutMs?: number): ExecResponse {
   const response: ExecResponse = {
     ok: result.exitCode === 0 && !result.timedOut && !result.error,
     command,
@@ -267,7 +285,7 @@ function buildResponse(command: string, result: CommandResult): ExecResponse {
   if (!response.ok) {
     const detail = extractAgentDeviceError(parsed);
     response.error = result.timedOut
-      ? `Command timed out after ${timeoutFor({ command })}ms`
+      ? `Command timed out after ${effectiveTimeoutMs ?? timeoutFor({ command })}ms`
       : detail
         ? formatAgentDeviceError(detail)
         : result.error || result.stderr.trim() || `Command exited with code ${String(result.exitCode)}`;
@@ -291,14 +309,28 @@ export function isIosUdid(value: string): boolean {
   return IOS_UDID_PATTERN.test(value.trim());
 }
 
+const ANDROID_EMULATOR_SERIAL = /^emulator-\d+$/;
+const ANDROID_HOST_PORT = /^(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):\d+$/;
+
+/** Registry ids look like "avd:Pixel_10_Pro"; agent-device wants the bare name. */
+export function stripAvdPrefix(value: string): string {
+  return value.trim().replace(/^avd:/i, "").trim();
+}
+
 function isAndroidSerial(value: string): boolean {
-  const target = value.trim();
-  return target.startsWith("emulator-") || target.includes(":") || !/\s/.test(target);
+  return ANDROID_EMULATOR_SERIAL.test(value) || ANDROID_HOST_PORT.test(value);
+}
+
+/** adb itself still addresses physical serials (e.g. R58M123ABC) with -s. */
+function isAdbSerial(value: string): boolean {
+  const target = stripAvdPrefix(value);
+  return target.length > 0 && !/\s/.test(target);
 }
 
 /**
  * agent-device selects Apple simulators by UDID and Android devices by ADB
- * serial. Names and AVD labels use the generic --device selector.
+ * serial (emulator-5554 or host:port). AVD names such as Pixel_10_Pro are not
+ * serials and must use the generic --device selector.
  */
 export function buildDeviceSelectorArgs(
   platform: string | undefined,
@@ -311,9 +343,11 @@ export function buildDeviceSelectorArgs(
     return isIosUdid(target) ? ["--udid", target] : ["--device", target];
   }
   if (normalized === "android" || normalized === "android-tv") {
-    return isAndroidSerial(target) ? ["--serial", target] : ["--device", target];
+    const serial = stripAvdPrefix(target);
+    if (!serial) return [];
+    return isAndroidSerial(serial) ? ["--serial", serial] : ["--device", serial];
   }
-  return ["--device", target];
+  return ["--device", stripAvdPrefix(target)];
 }
 
 async function invokeAgentDevice(
@@ -333,11 +367,12 @@ async function invokeAgentDevice(
   } catch (error) {
     return buildFailure(request.command, `Cannot resolve agent-device: ${(error as Error).message}`);
   }
+  const timeoutMs = timeoutFor(request);
   const result = await runFile(process.execPath, [entry, ...args], {
-    timeoutMs: timeoutFor(request),
-    env: getAndroidEnv()
+    timeoutMs,
+    env: buildEnrichedEnv()
   });
-  return buildResponse(command, result);
+  return buildResponse(command, result, timeoutMs);
 }
 
 function normalizeAvdName(value: string): string {
@@ -393,12 +428,7 @@ async function listIosSimulators(): Promise<DeviceInfo[]> {
   return output;
 }
 
-async function listAndroidDevices(): Promise<DeviceInfo[]> {
-  const [adbResult, avdResult] = await Promise.all([
-    runFile(androidToolPath("adb"), ["devices", "-l"], { timeoutMs: 15_000, env: getAndroidEnv() }),
-    runFile(androidToolPath("emulator"), ["-list-avds"], { timeoutMs: 15_000, env: getAndroidEnv() })
-  ]);
-
+function listAndroidDevices(adbResult: CommandResult, avdResult: CommandResult): DeviceInfo[] {
   const output: DeviceInfo[] = [];
   const running = new Set<string>();
   if (adbResult.stdout.trim()) {
@@ -459,7 +489,14 @@ async function listAndroidDevices(): Promise<DeviceInfo[]> {
 }
 
 export async function listLocalDevices(): Promise<DeviceInfo[]> {
-  const [iosDevices, androidDevices] = await Promise.all([listIosSimulators(), listAndroidDevices()]);
+  // simctl, adb and emulator are independent; run them together so a cold
+  // discovery costs one command's latency instead of three.
+  const [iosDevices, adbResult, avdResult] = await Promise.all([
+    listIosSimulators(),
+    runFile(androidToolPath("adb"), ["devices", "-l"], { timeoutMs: 15_000, env: buildEnrichedEnv() }),
+    runFile(androidToolPath("emulator"), ["-list-avds"], { timeoutMs: 15_000, env: buildEnrichedEnv() })
+  ]);
+  const androidDevices = listAndroidDevices(adbResult, avdResult);
   const merged = new Map<string, DeviceInfo>();
   for (const device of [...iosDevices, ...androidDevices]) {
     merged.set(`${device.platform}:${device.id}`, device);
@@ -498,7 +535,7 @@ function runFileBuffer(file: string, args: string[], timeoutMs: number): Promise
         timeout: timeoutMs,
         maxBuffer: MAX_BUFFER_BYTES,
         windowsHide: true,
-        env: getAndroidEnv()
+        env: buildEnrichedEnv()
       },
       (error, stdout, stderr) => {
         resolve({
@@ -515,6 +552,52 @@ function runFileBuffer(file: string, args: string[], timeoutMs: number): Promise
  * Standalone screenshots still work when no agent-device session is open by
  * falling back to the native simulator tooling.
  */
+const SCREENSHOT_RESIZE_THRESHOLD_BYTES = 400 * 1024;
+const SCREENSHOT_MAX_EDGE_PX = 1280;
+
+/**
+ * Retina screenshots are several megabytes but vision models only need about
+ * 1280px. sips ships with macOS, so this costs no extra dependency and shrinks
+ * a Tailscale transfer by roughly 10x. Pass --raw to keep the original.
+ */
+async function optimizeScreenshot(file: string, request: ExecRequest): Promise<void> {
+  if (process.platform !== "darwin") return;
+  if (request.args?.includes("--raw")) return;
+  if (!existsSync("/usr/bin/sips")) return;
+  try {
+    const info = await stat(file);
+    if (info.size <= SCREENSHOT_RESIZE_THRESHOLD_BYTES) return;
+    const resized = await runFile("/usr/bin/sips", ["-Z", String(SCREENSHOT_MAX_EDGE_PX), file], {
+      timeoutMs: 15_000
+    });
+    if (resized.exitCode !== 0) return;
+  } catch {
+    // A resize failure must never lose the screenshot.
+  }
+}
+
+function scrubScreenshotPath(value: unknown, tempFile: string): unknown {
+  if (typeof value === "string") return value.split(tempFile).join("[screenshot]");
+  if (Array.isArray(value)) return value.map((item) => scrubScreenshotPath(item, tempFile));
+  if (value && typeof value === "object") {
+    const output: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      output[key] = scrubScreenshotPath(item, tempFile);
+    }
+    return output;
+  }
+  return value;
+}
+
+/** The temp PNG is deleted, so never tell a model to open it. */
+function forgetScreenshotPath(response: ExecResponse, tempFile: string): ExecResponse {
+  response.stdout = String(scrubScreenshotPath(response.stdout, tempFile));
+  response.stderr = String(scrubScreenshotPath(response.stderr, tempFile));
+  if (response.error) response.error = String(scrubScreenshotPath(response.error, tempFile));
+  if (response.result !== undefined) response.result = scrubScreenshotPath(response.result, tempFile);
+  return response;
+}
+
 async function nativeScreenshotFallback(
   request: ExecRequest,
   tempFile: string
@@ -529,11 +612,11 @@ async function nativeScreenshotFallback(
     const result = await runFile("xcrun", ["simctl", "io", target, "screenshot", tempFile], {
       timeoutMs
     });
-    if (result.exitCode !== 0) return buildResponse(request.command, result);
+    if (result.exitCode !== 0) return buildResponse(request.command, result, timeoutMs);
   } else if (platform === "android" || platform === "android-tv") {
     const args =
-      request.device && isAndroidSerial(request.device)
-        ? ["-s", request.device, "exec-out", "screencap", "-p"]
+      request.device && isAdbSerial(request.device)
+        ? ["-s", stripAvdPrefix(request.device), "exec-out", "screencap", "-p"]
         : ["exec-out", "screencap", "-p"];
     const captured = await runFileBuffer(androidToolPath("adb"), args, timeoutMs);
     if (captured.error) return buildFailure(request.command, captured.error);
@@ -554,6 +637,7 @@ async function nativeScreenshotFallback(
   }
 
   try {
+    await optimizeScreenshot(tempFile, request);
     const data = await readFile(tempFile);
     return {
       ok: true,
@@ -579,21 +663,22 @@ async function handleScreenshot(request: ExecRequest): Promise<ExecResponse> {
     if (!extra) return buildFailure(request.command, "args must be an array of strings");
     const response = await invokeAgentDevice(request, ["screenshot", tempFile, ...extra]);
     if (!response.ok) {
-      if (!isSessionNotFound(response)) return response;
+      if (!isSessionNotFound(response)) return forgetScreenshotPath(response, tempFile);
       const fallback = await nativeScreenshotFallback(request, tempFile);
-      if (fallback.ok) return fallback;
+      if (fallback.ok) return forgetScreenshotPath(fallback, tempFile);
       response.error = `${response.error ?? "Screenshot failed"}; native fallback failed: ${fallback.error ?? "unknown error"}`;
-      return response;
+      return forgetScreenshotPath(response, tempFile);
     }
     try {
+      await optimizeScreenshot(tempFile, request);
       const data = await readFile(tempFile);
       response.artifactBase64 = data.toString("base64");
       response.artifactMime = "image/png";
-      return response;
+      return forgetScreenshotPath(response, tempFile);
     } catch (error) {
       response.ok = false;
       response.error = `Screenshot command succeeded but no PNG was written: ${(error as Error).message}`;
-      return response;
+      return forgetScreenshotPath(response, tempFile);
     }
   } finally {
     await rm(tempFile, { force: true }).catch(() => undefined);
@@ -673,23 +758,25 @@ async function fallbackInstall(
   extension: string
 ): Promise<ExecResponse> {
   const platform = request.platform ?? (extension === ".apk" ? "android" : "ios");
+  const timeoutMs = timeoutFor(request);
   if (extension === ".apk" || platform.startsWith("android")) {
-    const args = request.device
-      ? ["-s", request.device, "install", "-r", file]
+    const target = request.device ? stripAvdPrefix(request.device) : "";
+    const args = target && isAdbSerial(target)
+      ? ["-s", target, "install", "-r", file]
       : ["install", "-r", file];
     const result = await runFile(androidToolPath("adb"), args, {
-      timeoutMs: timeoutFor(request),
-      env: getAndroidEnv()
+      timeoutMs,
+      env: buildEnrichedEnv()
     });
-    return buildResponse(request.command, result);
+    return buildResponse(request.command, result, timeoutMs);
   }
 
   if (extension === ".app" && (platform === "ios" || platform === "tvos")) {
     const target = request.device ?? "booted";
     const result = await runFile("xcrun", ["simctl", "install", target, file], {
-      timeoutMs: timeoutFor(request)
+      timeoutMs
     });
-    return buildResponse(request.command, result);
+    return buildResponse(request.command, result, timeoutMs);
   }
 
   if (extension === ".app.zip" && (platform === "ios" || platform === "tvos")) {
@@ -703,15 +790,15 @@ async function fallbackInstall(
         return buildFailure(request.command, (error as Error).message);
       }
       const unzip = await runFile("ditto", ["-x", "-k", file, directory], {
-        timeoutMs: timeoutFor(request)
+        timeoutMs
       });
-      if (unzip.exitCode !== 0) return buildResponse(request.command, unzip);
+      if (unzip.exitCode !== 0) return buildResponse(request.command, unzip, timeoutMs);
       const app = await findAppBundle(directory);
       if (!app) return buildFailure(request.command, "The .app.zip archive did not contain an .app bundle");
       const result = await runFile("xcrun", ["simctl", "install", target, app], {
-        timeoutMs: timeoutFor(request)
+        timeoutMs
       });
-      return buildResponse(request.command, result);
+      return buildResponse(request.command, result, timeoutMs);
     } finally {
       await rm(directory, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -798,7 +885,7 @@ async function handleBoot(request: ExecRequest): Promise<ExecResponse> {
     const launched = await launchDetached(
       androidToolPath("emulator"),
       ["-avd", avdName],
-      getAndroidEnv(),
+      buildEnrichedEnv(),
       request.detached !== false
     );
     if (launched.error) return buildFailure(request.command, launched.error);

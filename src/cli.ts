@@ -3,6 +3,7 @@ import process from "node:process";
 import { SimmeshClient } from "./client.js";
 import { getConfigDir, loadConfig } from "./config.js";
 import { readDaemonState, SimmeshDaemon, stopLocalDaemon } from "./daemon.js";
+import { formatDoctorReport, runDoctor } from "./doctor.js";
 import { startStdioMcpServer } from "./mcp-server.js";
 import { discoverTailscalePeers, getLocalTailscaleIp } from "./network.js";
 import { getServiceStatus, installService, uninstallService } from "./service.js";
@@ -73,6 +74,13 @@ function redactPeer<T extends { token: string }>(peer: T): Omit<T, "token"> {
   return rest;
 }
 
+/** The loopback secret authenticates the daemon; it must never reach stdout. */
+function redactDaemonState<T extends { localSecret?: string }>(state: T | null): Omit<T, "localSecret"> | null {
+  if (!state) return null;
+  const { localSecret: _localSecret, ...rest } = state;
+  return rest;
+}
+
 function printHelp(): void {
   process.stdout.write(
     [
@@ -87,6 +95,7 @@ function printHelp(): void {
       "  service [install|uninstall|status]  Manage the background daemon service",
       "  status                           Show node, settings, daemon and peer status",
       "  devices [--peer <name>]          List simulators and emulators",
+      "  doctor                           Check Node, Tailscale, daemon and device tooling",
       "  code                             Create a 6-digit pairing code",
       "  pair <address> [--port <p>] [--code <code>] [--name <name>]",
       "  unpair <name>                    Remove a paired peer",
@@ -184,11 +193,15 @@ async function main(): Promise<void> {
       settings: config.settings,
       configDir: getConfigDir(),
       tailscaleIp,
-      daemon: state,
+      daemon: redactDaemonState(state),
       local: peers.local,
       peers: peers.peers,
       inboundTokenCount: config.inboundTokens.length
     });
+    return;
+  }
+  if (command === "doctor") {
+    process.stdout.write(`${formatDoctorReport(await runDoctor())}\n`);
     return;
   }
   if (command === "devices") {

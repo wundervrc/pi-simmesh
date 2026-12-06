@@ -4,6 +4,8 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadConfig } from "./config.js";
+import { probeDaemonInfo, readDaemonState, stopLocalDaemon } from "./daemon.js";
 import { getAndroidSdkRoot } from "./device-driver.js";
 
 export const SERVICE_NAME = "pi-simmesh";
@@ -16,6 +18,8 @@ export interface ServiceManifestOptions {
   envPath?: string;
   androidSdkRoot?: string | null;
   logPath?: string;
+  /** Sets SIMMESH_HOME for the installed service. Defaults to the ambient value. */
+  simmeshHome?: string;
 }
 
 export interface ServiceStatus {
@@ -35,6 +39,7 @@ interface NormalizedOptions {
   envPath: string;
   androidSdkRoot: string | null;
   logPath: string;
+  simmeshHome?: string;
 }
 
 interface CommandOutcome {
@@ -55,6 +60,8 @@ export function getCliEntryPath(explicit?: string): string {
 
 function normalizeOptions(options: ServiceManifestOptions = {}): NormalizedOptions {
   const homeDir = path.resolve(options.homeDir ?? homedir());
+  const simmeshHome = options.simmeshHome?.trim() || process.env.SIMMESH_HOME?.trim() || undefined;
+  const configDir = simmeshHome ? path.resolve(simmeshHome) : path.join(homeDir, ".simmesh");
   return {
     execPath: path.resolve(options.execPath ?? process.execPath),
     cliPath: path.resolve(options.cliPath ?? getCliEntryPath()),
@@ -62,7 +69,8 @@ function normalizeOptions(options: ServiceManifestOptions = {}): NormalizedOptio
     envPath: options.envPath ?? process.env.PATH ?? "",
     androidSdkRoot:
       options.androidSdkRoot === undefined ? getAndroidSdkRoot() : options.androidSdkRoot,
-    logPath: path.resolve(options.logPath ?? path.join(homeDir, ".simmesh", "daemon.log"))
+    logPath: path.resolve(options.logPath ?? path.join(configDir, "daemon.log")),
+    ...(simmeshHome ? { simmeshHome: path.resolve(simmeshHome) } : {})
   };
 }
 
@@ -147,6 +155,8 @@ export function launchAgentPlistPath(homeDir: string = homedir()): string {
 export function buildSystemdUnit(options: ServiceManifestOptions = {}): string {
   const normalized = normalizeOptions(options);
   const envPath = buildServicePath(options, "linux");
+  const environment = [`Environment="PATH=${envPath}"`];
+  if (normalized.simmeshHome) environment.push(`Environment="SIMMESH_HOME=${normalized.simmeshHome}"`);
   return [
     "[Unit]",
     `Description=${SERVICE_NAME} simulator and emulator mesh daemon`,
@@ -158,8 +168,9 @@ export function buildSystemdUnit(options: ServiceManifestOptions = {}): string {
     `ExecStart=${quoteIfNeeded(normalized.execPath)} ${quoteIfNeeded(normalized.cliPath)} daemon`,
     "Restart=on-failure",
     "RestartSec=3",
-    `Environment=PATH=${envPath}`,
-    `WorkingDirectory=${quoteIfNeeded(normalized.homeDir)}`,
+    ...environment,
+    // systemd parses this value itself; quoting the path breaks it.
+    `WorkingDirectory=${normalized.homeDir}`,
     "",
     "[Install]",
     "WantedBy=default.target",
@@ -186,7 +197,10 @@ export function buildLaunchAgentPlist(options: ServiceManifestOptions = {}): str
     "  <key>RunAtLoad</key>",
     "  <true/>",
     "  <key>KeepAlive</key>",
-    "  <true/>",
+    "  <dict>",
+    "    <key>SuccessfulExit</key>",
+    "    <false/>",
+    "  </dict>",
     "  <key>WorkingDirectory</key>",
     `  <string>${xmlEscape(normalized.homeDir)}</string>`,
     "  <key>StandardOutPath</key>",
@@ -197,6 +211,12 @@ export function buildLaunchAgentPlist(options: ServiceManifestOptions = {}): str
     "  <dict>",
     "    <key>PATH</key>",
     `    <string>${xmlEscape(envPath)}</string>`,
+    ...(normalized.simmeshHome
+      ? [
+          "    <key>SIMMESH_HOME</key>",
+          `    <string>${xmlEscape(normalized.simmeshHome)}</string>`
+        ]
+      : []),
     "  </dict>",
     "</dict>",
     "</plist>",
@@ -209,19 +229,71 @@ export function buildWindowsTaskCommand(options: ServiceManifestOptions = {}): s
   return `"${normalized.execPath}" "${normalized.cliPath}" daemon`;
 }
 
-export function buildWindowsTaskCreateArgs(options: ServiceManifestOptions = {}): string[] {
+export function windowsTaskXmlPath(options: ServiceManifestOptions = {}): string {
+  const normalized = normalizeOptions(options);
+  const directory = normalized.simmeshHome ?? path.join(normalized.homeDir, ".simmesh");
+  return path.join(directory, `${SERVICE_NAME}-task.xml`);
+}
+
+/**
+ * Task Scheduler XML instead of /TR. It keeps the task running without a
+ * timeout, allows battery starts, restarts on failure and hides the console
+ * window that otherwise flashes at logon.
+ */
+export function buildWindowsTaskXml(options: ServiceManifestOptions = {}): string {
+  const normalized = normalizeOptions(options);
   return [
-    "/Create",
-    "/TN",
-    SERVICE_NAME,
-    "/SC",
-    "ONLOGON",
-    "/RL",
-    "LIMITED",
-    "/F",
-    "/TR",
-    buildWindowsTaskCommand(options)
-  ];
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+    "  <RegistrationInfo>",
+    `    <Description>${SERVICE_NAME} simulator and emulator mesh daemon</Description>`,
+    "  </RegistrationInfo>",
+    "  <Triggers>",
+    "    <LogonTrigger>",
+    "      <Enabled>true</Enabled>",
+    "    </LogonTrigger>",
+    "  </Triggers>",
+    "  <Principals>",
+    '    <Principal id="Author">',
+    "      <LogonType>InteractiveToken</LogonType>",
+    "      <RunLevel>LeastPrivilege</RunLevel>",
+    "    </Principal>",
+    "  </Principals>",
+    "  <Settings>",
+    "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+    "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+    "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+    "    <AllowHardTerminate>true</AllowHardTerminate>",
+    "    <StartWhenAvailable>true</StartWhenAvailable>",
+    "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>",
+    "    <IdleSettings>",
+    "      <StopOnIdleEnd>false</StopOnIdleEnd>",
+    "      <RestartOnIdle>false</RestartOnIdle>",
+    "    </IdleSettings>",
+    "    <AllowStartOnDemand>true</AllowStartOnDemand>",
+    "    <Enabled>true</Enabled>",
+    "    <Hidden>true</Hidden>",
+    "    <RunOnlyIfIdle>false</RunOnlyIfIdle>",
+    "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+    "    <RestartOnFailure>",
+    "      <Interval>PT1M</Interval>",
+    "      <Count>3</Count>",
+    "    </RestartOnFailure>",
+    "  </Settings>",
+    '  <Actions Context="Author">',
+    "    <Exec>",
+    `      <Command>${xmlEscape(normalized.execPath)}</Command>`,
+    `      <Arguments>${xmlEscape(`"${normalized.cliPath}" daemon`)}</Arguments>`,
+    `      <WorkingDirectory>${xmlEscape(normalized.homeDir)}</WorkingDirectory>`,
+    "    </Exec>",
+    "  </Actions>",
+    "</Task>",
+    ""
+  ].join("\n");
+}
+
+export function buildWindowsTaskCreateArgs(options: ServiceManifestOptions = {}): string[] {
+  return ["/Create", "/TN", SERVICE_NAME, "/XML", windowsTaskXmlPath(options), "/F"];
 }
 
 function unsupportedStatus(platform: NodeJS.Platform): ServiceStatus {
@@ -272,7 +344,8 @@ export async function getServiceStatus(): Promise<ServiceStatus> {
         "print",
         `gui/${currentUid()}/${LAUNCH_AGENT_LABEL}`
       ]);
-      running = printed.ok;
+      // "launchctl print" exits 0 for a loaded-but-stopped job; check its state.
+      running = printed.ok && /state\s*=\s*running/.test(printed.stdout);
     }
     return {
       platform,
@@ -289,16 +362,17 @@ export async function getServiceStatus(): Promise<ServiceStatus> {
     };
   }
   if (platform === "win32") {
-    const query = await runCommand("schtasks", [
-      "/Query",
-      "/TN",
-      SERVICE_NAME,
-      "/FO",
-      "LIST",
-      "/V"
-    ]);
+    const query = await runCommand("schtasks", ["/Query", "/TN", SERVICE_NAME]);
     const installed = query.ok;
-    const running = installed && /Status:\s+Running/i.test(query.stdout);
+    // schtasks output is localized; ask the daemon itself instead of parsing
+    // an English-only "Status: Running" line.
+    let running = false;
+    if (installed) {
+      const state = await readDaemonState().catch(() => null);
+      const config = await loadConfig().catch(() => null);
+      const port = state?.port ?? config?.settings.port;
+      running = port ? (await probeDaemonInfo(port, 800)) !== null : false;
+    }
     return {
       platform,
       supported: true,
@@ -356,6 +430,9 @@ async function installMac(): Promise<ServiceStatus> {
 
 async function installWindows(): Promise<ServiceStatus> {
   const options = normalizeOptions();
+  const xmlPath = windowsTaskXmlPath(options);
+  await mkdir(path.dirname(xmlPath), { recursive: true });
+  await writeFile(xmlPath, buildWindowsTaskXml(options), { encoding: "utf8", mode: 0o600 });
   const create = await runCommand("schtasks", buildWindowsTaskCreateArgs(options));
   if (!create.ok) {
     throw new Error(`schtasks could not create the task: ${commandError(create)}`);
@@ -365,6 +442,9 @@ async function installWindows(): Promise<ServiceStatus> {
 }
 
 export async function installService(): Promise<ServiceStatus> {
+  // A foreground daemon already owns the port; stop it before the OS starts
+  // its own copy so the service does not fail with EADDRINUSE.
+  await stopLocalDaemon().catch(() => undefined);
   if (process.platform === "linux") return installLinux();
   if (process.platform === "darwin") return installMac();
   if (process.platform === "win32") return installWindows();
@@ -397,6 +477,7 @@ export async function uninstallService(): Promise<ServiceStatus> {
   }
   if (platform === "win32") {
     await runCommand("schtasks", ["/Delete", "/TN", SERVICE_NAME, "/F"]);
+    await rm(windowsTaskXmlPath(), { force: true }).catch(() => undefined);
     return getServiceStatus();
   }
   return unsupportedStatus(platform);

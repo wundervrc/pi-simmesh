@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { isIP } from "node:net";
 import path from "node:path";
 import {
@@ -118,10 +118,17 @@ function isLoopbackHost(host: string): boolean {
   return value.startsWith("127.") || value.startsWith("::ffff:127.");
 }
 
-async function localSecretHeaders(host: string): Promise<Record<string, string>> {
+/**
+ * The loopback secret in daemon.json only authenticates the daemon this host
+ * runs on. Sending it to any other loopback port (an SSH tunnel, a proxy or a
+ * different local daemon) would leak it, so the port must match exactly.
+ */
+async function localSecretHeaders(host: string, port?: number): Promise<Record<string, string>> {
   if (!isLoopbackHost(host)) return {};
   const state = await readDaemonState().catch(() => null);
-  return state?.localSecret ? { "X-Simmesh-Local-Secret": state.localSecret } : {};
+  if (!state?.localSecret) return {};
+  if (port !== undefined && state.port !== port) return {};
+  return { "X-Simmesh-Local-Secret": state.localSecret };
 }
 
 /**
@@ -155,12 +162,18 @@ function errorMessage(error: unknown): string {
 async function requestJson<T>(
   url: string,
   init: RequestInit,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<T> {
+  const timeout = AbortSignal.timeout(timeoutMs);
   let response: Response;
   try {
-    response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    response = await fetch(url, {
+      ...init,
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+    });
   } catch (error) {
+    if (signal?.aborted) throw new SimmeshHttpError(`Request to ${url} was aborted`);
     throw new SimmeshHttpError(`Cannot reach ${url}: ${errorMessage(error)}`);
   }
 
@@ -237,7 +250,7 @@ export class SimmeshClient {
     );
   }
 
-  async listPeers(): Promise<PeerListResult> {
+  async listPeers(options: { localOnly?: boolean } = {}): Promise<PeerListResult> {
     const config = await loadConfig();
     let localInfo: NodeInfo | undefined;
     try {
@@ -255,6 +268,8 @@ export class SimmeshClient {
       local: true
     };
     if (localInfo?.os) local.os = localInfo.os;
+    // The daemon HTTP MCP endpoint only exposes this host; skip remote probes.
+    if (options.localOnly) return { local, peers: [] };
 
     const peers = await Promise.all(
       uniquePeers(config.peers).map(async (peer): Promise<PeerStatus> => {
@@ -300,7 +315,9 @@ export class SimmeshClient {
       `${baseUrl(address, port)}/api/v1/pair`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        // Pairing over loopback is itself an admin action, so the local secret
+        // is sent only when this exact port is the local daemon.
+        headers: { ...(await localSecretHeaders(address, port)), "Content-Type": "application/json" },
         body: JSON.stringify(body)
       },
       15_000
@@ -400,7 +417,11 @@ export class SimmeshClient {
     return { local, peers, all };
   }
 
-  async execOnPeer(peerNameOrLocal: string, request: ExecRequest): Promise<ExecResponse> {
+  async execOnPeer(
+    peerNameOrLocal: string,
+    request: ExecRequest,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<ExecResponse> {
     const config = await loadConfig();
     const target = peerNameOrLocal.trim() || "local";
 
@@ -422,7 +443,7 @@ export class SimmeshClient {
     );
     if (!peer) throw new SimmeshHttpError(`No paired peer named ${target}`);
 
-    const loopbackHeaders = await localSecretHeaders(peer.address);
+    const loopbackHeaders = await localSecretHeaders(peer.address, peer.port);
     const outgoing: ExecRequest = { ...request };
     delete outgoing.appPath;
 
@@ -432,12 +453,17 @@ export class SimmeshClient {
         if (!existsSync(requestedPath)) {
           throw new SimmeshHttpError(`Artifact does not exist: ${requestedPath}`);
         }
-        const data = await readFile(requestedPath).catch((error: unknown) => {
+        let size: number;
+        try {
+          size = (await stat(requestedPath)).size;
+        } catch (error) {
           throw new SimmeshHttpError(`Cannot read ${requestedPath}: ${errorMessage(error)}`);
-        });
-        if (data.length > MAX_UPLOAD_BYTES) {
+        }
+        if (size > MAX_UPLOAD_BYTES) {
           throw new SimmeshHttpError("Artifact exceeds the 250 MB upload limit");
         }
+        // Stream the file straight from disk. Base64 in JSON needed the whole
+        // artifact in RAM on both ends.
         const upload = await requestJson<UploadResponse>(
           `${baseUrl(peer.address, peer.port)}/api/v1/upload`,
           {
@@ -445,11 +471,15 @@ export class SimmeshClient {
             headers: {
               ...authHeaders(peer.token),
               ...loopbackHeaders,
-              "Content-Type": "application/json"
+              "Content-Type": "application/octet-stream",
+              "Content-Length": String(size),
+              "X-Simmesh-Filename": path.basename(requestedPath)
             },
-            body: JSON.stringify({ filename: path.basename(requestedPath), dataBase64: data.toString("base64") })
-          },
-          10 * 60_000
+            body: createReadStream(requestedPath) as unknown as RequestInit["body"],
+            duplex: "half"
+          } as RequestInit,
+          10 * 60_000,
+          options.signal
         );
         if (!isRecord(upload) || typeof upload.path !== "string") {
           throw new SimmeshHttpError("Peer did not return an upload path");
@@ -470,7 +500,8 @@ export class SimmeshClient {
         headers: { ...authHeaders(peer.token), ...loopbackHeaders, "Content-Type": "application/json" },
         body: JSON.stringify(outgoing)
       },
-      timeoutMs
+      timeoutMs,
+      options.signal
     );
   }
 
@@ -482,7 +513,7 @@ export class SimmeshClient {
     }
     const payload = await requestJson<unknown>(
       `http://127.0.0.1:${config.settings.port}/api/v1/code/generate`,
-      { method: "POST", headers: await localSecretHeaders("127.0.0.1") },
+      { method: "POST", headers: await localSecretHeaders("127.0.0.1", config.settings.port) },
       5000
     );
     if (!isRecord(payload) || typeof payload.code !== "string" || typeof payload.expiresAt !== "number") {
@@ -492,26 +523,35 @@ export class SimmeshClient {
   }
 
   async updateLocalSettings(patch: Partial<SecuritySettings>): Promise<SettingsResponse> {
+    // Prefer the running daemon: it owns settings persistence and can report
+    // restartRequired against the binding it actually has. Writing config.json
+    // first would make the daemon answer "nothing changed".
+    const state = await readDaemonState().catch(() => null);
+    if (state) {
+      try {
+        return await requestJson<SettingsResponse>(
+          `http://127.0.0.1:${state.port}/api/v1/settings`,
+          {
+            method: "POST",
+            headers: {
+              ...(await localSecretHeaders("127.0.0.1", state.port)),
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify(patch)
+          },
+          3000
+        );
+      } catch (error) {
+        if (error instanceof SimmeshHttpError && error.status !== undefined) throw error;
+      }
+    }
+
     const config = await loadConfig();
-    const previousPort = config.settings.port;
     const before = { ...config.settings };
     const updated = await updateSettings(config, patch);
     const restartRequired =
       before.port !== updated.settings.port || before.tailscaleOnly !== updated.settings.tailscaleOnly;
-    try {
-      const live = await requestJson<SettingsResponse>(
-        `http://127.0.0.1:${previousPort}/api/v1/settings`,
-        {
-          method: "POST",
-          headers: { ...(await localSecretHeaders("127.0.0.1")), "Content-Type": "application/json" },
-          body: JSON.stringify(patch)
-        },
-        2000
-      );
-      return live;
-    } catch {
-      return { settings: updated.settings, restartRequired };
-    }
+    return { settings: updated.settings, restartRequired };
   }
 
   /**
@@ -522,12 +562,17 @@ export class SimmeshClient {
     const key = peerNameOrId.trim();
     if (!key) throw new SimmeshHttpError("A peer name or id is required");
     const config = await loadConfig();
+    const state = await readDaemonState().catch(() => null);
+    const port = state?.port ?? config.settings.port;
     try {
       const payload = await requestJson<unknown>(
-        `http://127.0.0.1:${config.settings.port}/api/v1/tokens/revoke`,
+        `http://127.0.0.1:${port}/api/v1/tokens/revoke`,
         {
           method: "POST",
-          headers: { ...(await localSecretHeaders("127.0.0.1")), "Content-Type": "application/json" },
+          headers: {
+            ...(await localSecretHeaders("127.0.0.1", port)),
+            "Content-Type": "application/json"
+          },
           body: JSON.stringify({ peerName: key })
         },
         3000
@@ -556,7 +601,7 @@ export class SimmeshClient {
       `${baseUrl(peer.address, peer.port)}/api/v1/devices`,
       {
         method: "GET",
-        headers: { ...authHeaders(peer.token), ...(await localSecretHeaders(peer.address)) }
+        headers: { ...authHeaders(peer.token), ...(await localSecretHeaders(peer.address, peer.port)) }
       },
       timeoutMs
     );

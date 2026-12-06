@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { SimmeshClient } from "../src/client.js";
 import { addPeer, loadConfig, saveConfig } from "../src/config.js";
 import { readDaemonState, SimmeshDaemon } from "../src/daemon.js";
 import type { DeviceInfo, NodeInfo, SecuritySettings, SourceClass } from "../src/types.js";
+import { getPackageVersion } from "../src/version.js";
 
 interface Harness {
   dir: string;
@@ -99,6 +103,12 @@ async function generateCode(harness: Harness): Promise<string> {
   const body = response.body as { code?: string };
   assert.match(body.code ?? "", /^\d{6}$/);
   return body.code as string;
+}
+
+function mcpToolText(body: unknown): string {
+  const result = asRecord(asRecord(body).result);
+  const content = result.content as { text?: string }[];
+  return content[0]?.text ?? "";
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -539,6 +549,7 @@ test("Streamable HTTP MCP lists the lazy gateway tools", async (t) => {
   assert.equal(initialized.status, 200);
   const initBody = asRecord(initialized.body);
   assert.equal(asRecord(initBody.result).serverInfo !== undefined, true);
+  assert.equal(asRecord(asRecord(initBody.result).serverInfo).version, await getPackageVersion());
 
   const listed = await mcpRequest(harness.port, listToolsPayload);
   assert.equal(listed.status, 200);
@@ -620,4 +631,214 @@ test("client pairs, aggregates devices, marks offline peers and unpairs", async 
   assert.equal(removed.name, paired.peer.name);
   const after = await loadConfig();
   assert.equal(after.peers.some((peer) => peer.name === paired.peer.name), false);
+});
+
+test("Origin headers are rejected on remote requests too", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinTailscale: false, requirePinOther: false },
+    classify: () => "tailscale"
+  });
+
+  assert.equal(
+    (await request(harness.url("/api/v1/info"), { headers: { Origin: "http://evil.example" } })).status,
+    403
+  );
+
+  const paired = await request(harness.url("/api/v1/pair"), { body: { peerName: "remote-origin" } });
+  assert.equal(paired.status, 200);
+  const token = String(asRecord(paired.body).token);
+  assert.equal((await request(harness.url("/api/v1/devices"), { token })).status, 200);
+  assert.equal(
+    (await request(harness.url("/api/v1/devices"), { token, headers: { Origin: "null" } })).status,
+    403
+  );
+});
+
+test("admin routes reject remote bearer tokens and require the local secret", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinTailscale: false, requirePinOther: false },
+    classify: (reqUrl) => (reqUrl.startsWith("/api/v1/pair") ? "tailscale" : "loopback")
+  });
+
+  const paired = await request(harness.url("/api/v1/pair"), { body: { peerName: "remote-admin" } });
+  assert.equal(paired.status, 200);
+  const token = String(asRecord(paired.body).token);
+
+  for (const pathname of ["/api/v1/settings", "/api/v1/code/generate", "/api/v1/tokens/revoke", "/api/v1/shutdown"]) {
+    const response = await request(harness.url(pathname), {
+      method: "POST",
+      token,
+      ...(pathname === "/api/v1/settings" || pathname === "/api/v1/tokens/revoke"
+        ? { body: pathname.endsWith("revoke") ? { peerName: "remote-admin" } : { port: 47112 } }
+        : {})
+    });
+    assert.equal(response.status, 401, `${pathname} must not accept a bearer token`);
+  }
+
+  const withSecret = await request(harness.url("/api/v1/settings"), {
+    localSecret: harness.localSecret,
+    body: { requirePinTailscale: false }
+  });
+  assert.equal(withSecret.status, 200);
+
+  // Even with the secret, a non-loopback source cannot administer this host.
+  const remoteHarness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinOther: false },
+    classify: () => "tailscale"
+  });
+  assert.equal(
+    (await request(remoteHarness.url("/api/v1/settings"), {
+      method: "POST",
+      localSecret: remoteHarness.localSecret,
+      body: { port: 47113 }
+    })).status,
+    403
+  );
+  assert.equal(
+    (await request(remoteHarness.url("/api/v1/shutdown"), {
+      method: "POST",
+      localSecret: remoteHarness.localSecret
+    })).status,
+    403
+  );
+});
+
+test("HTTP MCP enforces the remote exec policy and stays local-only", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: false, requirePinOther: false },
+    classify: () => "tailscale"
+  });
+
+  const initialized = await mcpRequest(harness.port, initializePayload);
+  assert.equal(initialized.status, 200);
+
+  const runCall = (id: number, args: Record<string, unknown>) =>
+    mcpRequest(harness.port, {
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name: "simmesh_run", arguments: args }
+    });
+
+  const blockedPath = await runCall(20, { command: "install", artifactPath: "/etc/hosts.apk" });
+  assert.equal(blockedPath.status, 200);
+  assert.equal(asRecord(asRecord(blockedPath.body).result).isError, true);
+  assert.match(mcpToolText(blockedPath.body), /uploads directory/);
+
+  const blockedArg = await runCall(21, { command: "open", args: ["/x.apk"] });
+  assert.equal(asRecord(asRecord(blockedArg.body).result).isError, true);
+  assert.match(mcpToolText(blockedArg.body), /uploaded artifact/);
+
+  const blockedCommand = await runCall(22, { command: "rm", args: [] });
+  assert.equal(asRecord(asRecord(blockedCommand.body).result).isError, true);
+  assert.match(mcpToolText(blockedCommand.body), /not allowed/);
+
+  const peersCall = await mcpRequest(harness.port, {
+    jsonrpc: "2.0",
+    id: 23,
+    method: "tools/call",
+    params: { name: "simmesh_peers", arguments: {} }
+  });
+  const peersBody = JSON.parse(mcpToolText(peersCall.body)) as {
+    local?: { name?: string };
+    peers: unknown[];
+  };
+  assert.equal(Array.isArray(peersBody.peers), true);
+  assert.equal(peersBody.peers.length, 0);
+  assert.equal(typeof peersBody.local?.name, "string");
+
+  const devicesCall = await mcpRequest(harness.port, {
+    jsonrpc: "2.0",
+    id: 24,
+    method: "tools/call",
+    params: { name: "simmesh_devices", arguments: {} }
+  });
+  const devicesBody = JSON.parse(mcpToolText(devicesCall.body)) as {
+    local: DeviceInfo[];
+    peers: unknown[];
+    all: DeviceInfo[];
+  };
+  assert.deepEqual(devicesBody.peers, []);
+  assert.equal(devicesBody.all.every((device) => device.hostPeer === "local"), true);
+});
+
+test("octet-stream uploads stream to disk and keep the JSON form working", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinTailscale: false, requirePinOther: false },
+    classify: () => "tailscale"
+  });
+  const paired = await request(harness.url("/api/v1/pair"), { body: { peerName: "uploader" } });
+  const token = String(asRecord(paired.body).token);
+
+  const payload = Buffer.from("streamed apk bytes");
+  const response = await fetch(harness.url("/api/v1/upload"), {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/octet-stream",
+      "X-Simmesh-Filename": "../../Large App.apk",
+      "Content-Length": String(payload.length)
+    },
+    body: payload
+  });
+  assert.equal(response.status, 200);
+  const body = asRecord(await response.json());
+  const uploadPath = String(body.path);
+  assert.equal(path.dirname(uploadPath), path.join(harness.dir, "uploads"));
+  assert.equal(path.basename(uploadPath).endsWith("Large_App.apk"), true);
+  assert.deepEqual(await readFile(uploadPath), payload);
+
+  const empty = await fetch(harness.url("/api/v1/upload"), {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/octet-stream",
+      "X-Simmesh-Filename": "empty.apk"
+    },
+    body: Buffer.alloc(0)
+  });
+  assert.equal(empty.status, 400);
+});
+
+test("updateLocalSettings reports restartRequired against the bound binding", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: true, requirePinOther: true },
+    classify: () => "loopback"
+  });
+  // The harness binds port 0 for isolation. Point the persisted setting at the
+  // actual bound port so this mirrors a normal daemon that owns its port.
+  const config = await loadConfig();
+  config.settings.port = harness.port;
+  await saveConfig(config);
+
+  const client = new SimmeshClient();
+
+  const harmless = await client.updateLocalSettings({ requirePinTailscale: false });
+  assert.equal(harmless.settings.requirePinTailscale, false);
+  assert.equal(harmless.restartRequired, false);
+
+  const portChange = await client.updateLocalSettings({ port: harness.port + 1 });
+  assert.equal(portChange.settings.port, harness.port + 1);
+  assert.equal(portChange.restartRequired, true);
+
+  const tailscaleChange = await client.updateLocalSettings({ tailscaleOnly: false });
+  assert.equal(tailscaleChange.settings.tailscaleOnly, false);
+  assert.equal(tailscaleChange.restartRequired, true);
+});
+
+test("pi-simmesh status redacts the daemon local secret", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: false, requirePinTailscale: false, requirePinOther: false },
+    classify: () => "loopback"
+  });
+  const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    ["--import", "tsx", cliPath, "status"],
+    { env: { ...process.env, SIMMESH_HOME: harness.dir }, timeout: 60_000 }
+  );
+  assert.equal(stdout.includes(harness.localSecret), false);
+  const parsed = JSON.parse(stdout) as { daemon?: { port?: number; localSecret?: string } };
+  assert.equal(parsed.daemon?.localSecret, undefined);
+  assert.equal(parsed.daemon?.port, harness.port);
 });

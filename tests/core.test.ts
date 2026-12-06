@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -17,14 +17,18 @@ import {
   resolveAgentDeviceEntry,
   unsafeZipEntry
 } from "../src/device-driver.js";
+import { formatDoctorReport } from "../src/doctor.js";
+import { checkRemoteExecPolicy, enforceRemoteExecPolicy } from "../src/exec-policy.js";
 import { classifyIp } from "../src/network.js";
 import { PairingManager } from "../src/pairing.js";
 import {
   buildLaunchAgentPlist,
   buildSystemdUnit,
   buildWindowsTaskCreateArgs,
+  buildWindowsTaskXml,
   launchAgentPlistPath,
-  systemdUnitPath
+  systemdUnitPath,
+  windowsTaskXmlPath
 } from "../src/service.js";
 import { DEFAULT_SECURITY_SETTINGS } from "../src/types.js";
 
@@ -164,7 +168,9 @@ test("device selectors map UDIDs, ADB serials and names to the right agent-devic
   assert.deepEqual(buildDeviceSelectorArgs("ios", "iPhone 15 Pro"), ["--device", "iPhone 15 Pro"]);
   assert.deepEqual(buildDeviceSelectorArgs("android", "emulator-5554"), ["--serial", "emulator-5554"]);
   assert.deepEqual(buildDeviceSelectorArgs("android", "192.168.1.20:5555"), ["--serial", "192.168.1.20:5555"]);
-  assert.deepEqual(buildDeviceSelectorArgs("android", "R58M123ABC"), ["--serial", "R58M123ABC"]);
+  assert.deepEqual(buildDeviceSelectorArgs("android", "127.0.0.1:5555"), ["--serial", "127.0.0.1:5555"]);
+  assert.deepEqual(buildDeviceSelectorArgs("android", "avd:Pixel_10_Pro"), ["--device", "Pixel_10_Pro"]);
+  assert.deepEqual(buildDeviceSelectorArgs("android", "Pixel_10_Pro"), ["--device", "Pixel_10_Pro"]);
   assert.deepEqual(buildDeviceSelectorArgs("android-tv", "emulator-5556"), ["--serial", "emulator-5556"]);
   assert.deepEqual(buildDeviceSelectorArgs("android", "Pixel 7 API 34"), ["--device", "Pixel 7 API 34"]);
   assert.deepEqual(buildDeviceSelectorArgs(undefined, "Pixel 7 API 34"), ["--device", "Pixel 7 API 34"]);
@@ -195,12 +201,20 @@ test("background service manifests include restart policy, logs and PATH", () =>
   assert.match(unit, /RestartSec=3/);
   assert.ok(unit.includes("/opt/node/bin"));
   assert.ok(unit.includes("/home/tester/Android/Sdk/platform-tools"));
+  assert.match(unit, /Environment="PATH=\/opt\/node\/bin:[^"]*Android\/Sdk\/platform-tools[^"]*"/);
+  // systemd parses WorkingDirectory itself, so quoting the path breaks it.
+  assert.match(unit, /^WorkingDirectory=\/home\/tester$/m);
   assert.equal(systemdUnitPath("/home/tester"), path.join("/home/tester", ".config", "systemd", "user", "pi-simmesh.service"));
+
+  const unitWithHome = buildSystemdUnit({ ...options, simmeshHome: "/home/tester/.simmesh" });
+  assert.ok(unitWithHome.includes('Environment="SIMMESH_HOME=/home/tester/.simmesh"'));
 
   const plist = buildLaunchAgentPlist(options);
   assert.ok(plist.includes("<string>io.wundervrc.pi-simmesh</string>"));
   assert.ok(plist.includes("<key>RunAtLoad</key>"));
   assert.ok(plist.includes("<key>KeepAlive</key>"));
+  assert.ok(plist.includes("<key>SuccessfulExit</key>"));
+  assert.ok(plist.includes("<false/>"));
   assert.ok(plist.includes("/home/tester/.simmesh/daemon.log"));
   assert.ok(plist.includes("/opt/homebrew/bin"));
   assert.ok(plist.includes("/usr/local/bin"));
@@ -210,15 +224,37 @@ test("background service manifests include restart policy, logs and PATH", () =>
     path.join("/home/tester", "Library", "LaunchAgents", "io.wundervrc.pi-simmesh.plist")
   );
 
+  const plistWithHome = buildLaunchAgentPlist({ ...options, simmeshHome: "/home/tester/.simmesh" });
+  assert.ok(plistWithHome.includes("<key>SIMMESH_HOME</key>"));
+
+  const xml = buildWindowsTaskXml(options);
+  assert.ok(xml.includes("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+  assert.ok(xml.includes("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+  assert.ok(xml.includes("<RestartOnFailure>"));
+  assert.ok(xml.includes("<Hidden>true</Hidden>"));
+  assert.ok(xml.includes("/opt/pi-simmesh/dist/cli.js"));
+  assert.ok(xml.includes("<WorkingDirectory>/home/tester</WorkingDirectory>"));
+
   const task = buildWindowsTaskCreateArgs(options);
-  assert.ok(task.includes("/TN"));
-  assert.ok(task.includes("pi-simmesh"));
-  assert.ok(task.includes("ONLOGON"));
-  assert.ok(task.includes("LIMITED"));
-  const command = task[task.indexOf("/TR") + 1] ?? "";
-  assert.ok(command.includes("/opt/pi-simmesh/dist/cli.js"));
-  assert.ok(command.endsWith(" daemon"));
-}); 
+  assert.deepEqual(task, ["/Create", "/TN", "pi-simmesh", "/XML", windowsTaskXmlPath(options), "/F"]);
+  assert.equal(windowsTaskXmlPath(options), "/home/tester/.simmesh/pi-simmesh-task.xml");
+});
+
+test("doctor formats a short fix for every failing check", () => {
+  const report = formatDoctorReport({
+    ok: false,
+    deviceCount: 2,
+    checks: [
+      { name: "Node.js", ok: true, detail: "v22.0.0" },
+      { name: "Tailscale", ok: false, detail: "CLI not found", fix: "Install Tailscale" }
+    ]
+  });
+  assert.match(report, /OK\s+Node\.js: v22\.0\.0/);
+  assert.match(report, /FAIL\s+Tailscale: CLI not found/);
+  assert.match(report, /fix: Install Tailscale/);
+  assert.match(report, /Devices visible on this host: 2/);
+});
+
 
 test("Android SDK detection ignores stale roots without platform-tools or emulator", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "pi-simmesh-android-"));
@@ -239,4 +275,61 @@ test("Android SDK detection ignores stale roots without platform-tools or emulat
   assert.notEqual(getAndroidSdkRoot(), path.resolve(stale));
   await mkdir(path.join(stale, "platform-tools"), { recursive: true });
   assert.equal(getAndroidSdkRoot(), path.resolve(stale));
+});
+
+test("remote exec policy confines commands, flags and artifacts", async (t) => {
+  const uploads = await mkdtemp(path.join(tmpdir(), "pi-simmesh-policy-"));
+  t.after(async () => {
+    await rm(uploads, { recursive: true, force: true });
+  });
+  const upload = path.join(uploads, "app.apk");
+  await writeFile(upload, "apk");
+
+  assert.equal(checkRemoteExecPolicy({ command: "snapshot", device: "emulator-5554", args: ["-i"] }, uploads), null);
+  assert.equal(checkRemoteExecPolicy({ command: "install", artifactPath: upload }, uploads), null);
+  assert.equal(checkRemoteExecPolicy({ command: "boot", platform: "android" }, uploads), null);
+  assert.equal(checkRemoteExecPolicy({ command: "open", args: ["com.example.app"] }, uploads), null);
+  assert.equal(
+    checkRemoteExecPolicy({ command: "open", args: ["exp://127.0.0.1:8081"] }, uploads),
+    null
+  );
+  assert.equal(checkRemoteExecPolicy({ command: "type", args: ["hello world"] }, uploads), null);
+  assert.equal(checkRemoteExecPolicy({ command: "open", args: [upload] }, uploads), null);
+
+  assert.match(
+    checkRemoteExecPolicy({ command: "install", artifactPath: "/etc/hosts.apk" }, uploads)?.message ?? "",
+    /uploads directory/
+  );
+  assert.match(
+    checkRemoteExecPolicy(
+      { command: "install", artifactPath: path.join(uploads, "..", "evil.apk") },
+      uploads
+    )?.message ?? "",
+    /uploads directory/
+  );
+  assert.match(
+    checkRemoteExecPolicy({ command: "open", args: ["/x.apk"] }, uploads)?.message ?? "",
+    /uploaded artifact/
+  );
+  assert.match(
+    checkRemoteExecPolicy({ command: "open", args: ["evil.apk"] }, uploads)?.message ?? "",
+    /uploaded artifact/
+  );
+  assert.match(
+    checkRemoteExecPolicy({ command: "open", appPath: "/Applications/My.app" }, uploads)?.message ?? "",
+    /appPath is not allowed/
+  );
+  assert.match(checkRemoteExecPolicy({ command: "rm" }, uploads)?.message ?? "", /not allowed/);
+  assert.match(
+    checkRemoteExecPolicy({ command: "open", platform: "solaris" as never }, uploads)?.message ?? "",
+    /platform must be one of/
+  );
+  assert.match(
+    checkRemoteExecPolicy({ command: "open", device: "--device" }, uploads)?.message ?? "",
+    /must not start with/
+  );
+  assert.match(
+    checkRemoteExecPolicy({ command: "press", args: ["--force"] }, uploads)?.message ?? "",
+    /not allowed/
+  );
 });

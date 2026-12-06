@@ -6,9 +6,11 @@ import { z } from "zod";
 import { SIMMESH_TOOL_CATALOG } from "./catalog.js";
 import type { CatalogEntry } from "./catalog.js";
 import { SimmeshClient } from "./client.js";
+import { getUploadsDir } from "./daemon.js";
+import { listLocalDevices } from "./device-driver.js";
+import { checkRemoteExecPolicy, PLATFORM_VALUES } from "./exec-policy.js";
 import type { DevicePlatform, ExecRequest, ExecResponse } from "./types.js";
-
-const PLATFORM_VALUES = ["ios", "android", "android-tv", "tvos", "macos", "windows", "linux"] as const;
+import { getPackageVersion } from "./version.js";
 
 function textContent(value: unknown): { type: "text"; text: string } {
   return {
@@ -63,11 +65,12 @@ export interface McpServerOptions {
   allowAppPath?: boolean;
 }
 
-export function createSimmeshMcpServer(
+export async function createSimmeshMcpServer(
   client = new SimmeshClient(),
   options: McpServerOptions = {}
-): McpServer {
-  const server = new McpServer({ name: "pi-simmesh", version: "0.1.0" });
+): Promise<McpServer> {
+  const server = new McpServer({ name: "pi-simmesh", version: await getPackageVersion() });
+  const forceLocal = options.forceLocal === true;
 
   server.registerTool(
     "simmesh_peers",
@@ -79,7 +82,9 @@ export function createSimmeshMcpServer(
     },
     async () => {
       try {
-        return { content: [textContent(await client.listPeers())] };
+        const peers = await client.listPeers({ localOnly: forceLocal });
+        // The daemon HTTP endpoint only ever exposes this host.
+        return { content: [textContent(forceLocal ? { local: peers.local, peers: [] } : peers)] };
       } catch (error) {
         return errorResult(error);
       }
@@ -98,6 +103,11 @@ export function createSimmeshMcpServer(
     },
     async (args) => {
       try {
+        if (forceLocal) {
+          const devices = await listLocalDevices();
+          const local = devices.map((device) => ({ ...device, hostPeer: "local" }));
+          return { content: [textContent({ local, peers: [], all: local })] };
+        }
         return { content: [textContent(await client.listAllDevices(args.peer))] };
       } catch (error) {
         return errorResult(error);
@@ -123,7 +133,12 @@ export function createSimmeshMcpServer(
       description:
         "Run any simulator command on a peer or on local. Pass appPath to install a local artifact on a remote peer; it is uploaded automatically. A screenshot returns an image content block.",
       inputSchema: {
-        command: z.string().min(1).describe("Command such as open, snapshot, press, fill, type, swipe, screenshot, boot, close, install or logs."),
+        command: z
+          .string()
+          .min(1)
+          .describe(
+            "Command such as open, snapshot, press, fill, type, swipe, screenshot, boot, close, install or logs."
+          ),
         peer: z.string().optional().describe("Peer name or id. Defaults to local."),
         device: z.string().optional().describe("Device id, simulator UDID or AVD name."),
         platform: z.enum(PLATFORM_VALUES).optional().describe("Target platform."),
@@ -138,16 +153,20 @@ export function createSimmeshMcpServer(
     },
     async (args) => {
       try {
-        if (options.allowAppPath === false && args.appPath !== undefined && args.appPath !== "") {
-          return errorResult(
-            new Error("appPath is not allowed over the daemon HTTP MCP endpoint")
-          );
+        const request = toExecRequest({ ...args, platform: args.platform as DevicePlatform | undefined });
+        let peer: string;
+        if (forceLocal) {
+          const issue = checkRemoteExecPolicy(request, getUploadsDir());
+          if (issue) return errorResult(new Error(issue.message));
+          // Ignore any peer hint from a remote caller: this host only runs locally.
+          peer = "local";
+        } else {
+          if (options.allowAppPath === false && args.appPath !== undefined && args.appPath !== "") {
+            return errorResult(new Error("appPath is not allowed over the daemon HTTP MCP endpoint"));
+          }
+          peer = args.peer ?? "local";
         }
-        const peer = options.forceLocal ? "local" : (args.peer ?? "local");
-        const response = await client.execOnPeer(
-          peer,
-          toExecRequest({ ...args, platform: args.platform as DevicePlatform | undefined })
-        );
+        const response = await client.execOnPeer(peer, request);
         const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [
           textContent(summarizeExec(response))
         ];
@@ -158,7 +177,7 @@ export function createSimmeshMcpServer(
             mimeType: response.artifactMime ?? "image/png"
           });
         }
-        return { content };
+        return { content, isError: !response.ok };
       } catch (error) {
         return errorResult(error);
       }
@@ -169,7 +188,7 @@ export function createSimmeshMcpServer(
 }
 
 export async function startStdioMcpServer(options?: { client?: SimmeshClient }): Promise<McpServer> {
-  const server = createSimmeshMcpServer(options?.client);
+  const server = await createSimmeshMcpServer(options?.client);
   await server.connect(new StdioServerTransport());
   return server;
 }
@@ -185,10 +204,10 @@ export type HttpMcpHandler = (
 
 export function createHttpMcpHandler(): HttpMcpHandler {
   return async (req, res, body) => {
-    // The daemon's /mcp endpoint is reachable by paired peers. Pin it to this
-    // host so a remote caller can never pivot to another peer or install a
-    // local path.
-    const server = createSimmeshMcpServer(new SimmeshClient(), {
+    // The daemon /mcp endpoint is reachable by paired peers. Pin it to this
+    // host and reuse the same remote exec policy as /api/v1/exec so a remote
+    // caller can never pivot to another peer or use a host path.
+    const server = await createSimmeshMcpServer(new SimmeshClient(), {
       forceLocal: true,
       allowAppPath: false
     });

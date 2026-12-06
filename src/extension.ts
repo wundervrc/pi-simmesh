@@ -6,6 +6,7 @@ import type { AllDevicesResult, PeerListResult } from "./client.js";
 import { getConfigDir, loadConfig } from "./config.js";
 import { ensureLocalDaemon, readDaemonState, stopLocalDaemon } from "./daemon.js";
 import { listLocalDevices } from "./device-driver.js";
+import { formatDoctorReport, runDoctor } from "./doctor.js";
 import { getLocalTailscaleIp } from "./network.js";
 import { getServiceStatus, installService, uninstallService } from "./service.js";
 import type { ServiceStatus } from "./service.js";
@@ -127,6 +128,7 @@ function buildExecRequest(params: {
   command?: string;
   device?: string;
   platform?: string;
+  session?: string;
   args?: string[];
   appPath?: string;
   artifactPath?: string;
@@ -137,6 +139,7 @@ function buildExecRequest(params: {
   const request: ExecRequest = { command };
   if (params.device) request.device = params.device;
   if (params.platform) request.platform = params.platform as DevicePlatform;
+  if (params.session) request.session = params.session;
   if (params.args) request.args = params.args;
   if (params.appPath) request.appPath = params.appPath;
   if (params.artifactPath) request.artifactPath = params.artifactPath;
@@ -373,7 +376,8 @@ async function unpairInteractive(ctx: ExtensionCommandContext, requested?: strin
       const index = labels.indexOf(selection);
       const peer = index >= 0 ? config.peers[index] : undefined;
       if (!peer) return;
-      name = peer.name;
+      // Names are display labels and may collide or be renamed; remove by id.
+      name = peer.id;
     }
     const removed = await client.unpairPeer(name);
     ctx.ui.notify(`Unpaired ${removed.name}.`, "info");
@@ -394,6 +398,17 @@ async function daemonCommand(ctx: ExtensionCommandContext, args: string): Promis
     ctx.ui.notify(result.running ? "Daemon is running." : `Daemon not running: ${result.error ?? "unknown error"}`, result.running ? "info" : "error");
   } catch (error) {
     ctx.ui.notify(`Daemon command failed: ${message(error)}`, "error");
+  }
+}
+
+async function showDoctor(ctx: ExtensionCommandContext): Promise<void> {
+  try {
+    ctx.ui.setStatus("simmesh", "Running doctor...");
+    ctx.ui.notify(formatDoctorReport(await runDoctor()), "info");
+  } catch (error) {
+    ctx.ui.notify(`Doctor failed: ${message(error)}`, "error");
+  } finally {
+    ctx.ui.setStatus("simmesh", undefined);
   }
 }
 
@@ -418,6 +433,8 @@ async function dispatch(ctx: ExtensionCommandContext, args: string): Promise<voi
       return serviceInteractive(ctx, rest.join(" "));
     case "status":
       return showStatus(ctx);
+    case "doctor":
+      return showDoctor(ctx);
     default:
       ctx.ui.notify(
         [
@@ -429,7 +446,8 @@ async function dispatch(ctx: ExtensionCommandContext, args: string): Promise<voi
           "/simmesh settings",
           "/simmesh unpair [name]",
           "/simmesh daemon [stop]",
-          "/simmesh service [install|uninstall|status]"
+          "/simmesh service [install|uninstall|status]",
+          "/simmesh doctor"
         ].join("\n"),
         "info"
       );
@@ -470,13 +488,14 @@ export default function simmeshExtension(pi: ExtensionAPI): void {
       peer: Type.Optional(Type.String({ description: "Peer name or id. Defaults to local." })),
       command: Type.Optional(Type.String({ description: "agent-device command for run, such as open, snapshot, press, fill, screenshot or install." })),
       device: Type.Optional(Type.String({ description: "Device id, simulator UDID or AVD name." })),
+      session: Type.Optional(Type.String({ description: "Session id returned by open." })),
       platform: Type.Optional(Type.String({ description: "ios, android, android-tv, tvos, macos, windows or linux." })),
       args: Type.Optional(Type.Array(Type.String(), { description: "Extra positional command arguments." })),
       appPath: Type.Optional(Type.String({ description: "Local .apk, .ipa or .app.zip to install. Remote upload is automatic." })),
       artifactPath: Type.Optional(Type.String({ description: "Artifact path already present on the peer." })),
       timeoutMs: Type.Optional(Type.Number({ description: "Command timeout in milliseconds." }))
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
       try {
         if (params.action === "peers") {
           return { content: [{ type: "text" as const, text: formatPeers(await client.listPeers()) }], details: {} };
@@ -504,14 +523,16 @@ export default function simmeshExtension(pi: ExtensionAPI): void {
           return { content: [{ type: "text" as const, text: JSON.stringify(summary, null, 2) }], details: {} };
         }
 
-        const response = await client.execOnPeer(params.peer ?? "local", buildExecRequest(params));
+        const response = await client.execOnPeer(params.peer ?? "local", buildExecRequest(params), {
+          signal
+        });
         const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [
           { type: "text", text: summarizeExec(response) }
         ];
         if (params.command?.trim().toLowerCase() === "screenshot" && response.artifactBase64) {
           content.push({ type: "image", data: response.artifactBase64, mimeType: "image/png" });
         }
-        return { content, details: {} };
+        return { content, details: {}, isError: !response.ok };
       } catch (error) {
         return {
           content: [{ type: "text" as const, text: `simmesh: ${message(error)}` }],
@@ -547,6 +568,10 @@ export default function simmeshExtension(pi: ExtensionAPI): void {
   pi.registerCommand("simmesh-settings", {
     description: "Open the pi-simmesh security and daemon settings",
     handler: (_args, ctx) => settingsInteractive(ctx)
+  });
+  pi.registerCommand("simmesh-doctor", {
+    description: "Check Node, Tailscale, daemon, Xcode, Android SDK and service health",
+    handler: (_args, ctx) => showDoctor(ctx)
   });
   pi.registerCommand("simmesh-service", {
     description: "Install, uninstall or inspect the background daemon service",

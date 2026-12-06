@@ -1,30 +1,28 @@
 ---
 name: simmesh
-description: Control iOS simulators and Android emulators on this machine and paired peers through the simmesh tool.
+description: Drive iOS simulators and Android emulators on this host or on paired peers through the simmesh tool.
 ---
 
 # Simmesh
 
-Use the `simmesh` tool to inspect and control simulators on this host or on a paired peer over Tailscale.
+`simmesh` controls simulators locally or on peers over Tailscale. Peers are paired hosts.
 
-## Workflow
+## Flow
 
-1. Call `simmesh` with `action: "peers"` to see the local host and paired peers.
-2. Call `simmesh` with `action: "devices"` and an optional `peer` to pick a device.
-3. Call `simmesh` with `action: "tools"` to discover supported commands and argument shapes.
-4. Call `simmesh` with `action: "run"` and a command such as `open`, `snapshot`, `press` or `fill`.
+1. `peers` lists the local host and paired peers.
+2. `devices` lists simulators and emulators, optionally scoped with `peer`.
+3. `tools` returns the command catalog. Call once if command shapes are unclear.
+4. `run` executes a command with `peer` `device` and `platform`.
 
-## Commands
+## Drive an app
 
-- `open` starts an app or deep link on a device.
-- `snapshot` returns the accessibility tree with refs such as `@e2`.
-- `press` clicks a ref and `fill` replaces text in a field.
-- `screenshot` returns the screen as an image block.
-- `install` accepts a local `appPath` and uploads it automatically for a remote peer.
-- `close` ends the device session when work is finished.
+`open` then `snapshot args: ["-i"]` then `press`/`fill` then `screenshot` then `close`.
 
-Prefer `snapshot` before `press` or `fill` so refs are current. Close sessions when done.
+Reuse the `session` returned by `open` on every later call. Snapshot before press or fill so refs like `@e2` are current. Close the session when done.
 
-## Pairing
+## Rules
 
-On the simulator host run `/simmesh-code` in Pi to show a short-lived 6-digit code. On the other host run `/simmesh-pair` and choose the peer. Pairing stores a bearer token in `~/.simmesh/config.json`.
+- Installing: pass a local `appPath` (`.apk` `.ipa` or `.app.zip`) and simmesh uploads it to remote peers automatically. Never pass a remote `artifactPath`. It is restricted to the peer uploads directory.
+- Screenshots: `screenshot` works standalone without `open` and returns an inline image. It is downscaled on macOS, so pass `args: ["--raw"]` only for full Retina pixels.
+- Device ids: pass the UDID serial or AVD name from `devices` as `device` with `platform` set to `ios` `android` or `android-tv`.
+- Pairing: run `/simmesh-code` on the host and `/simmesh-pair` on the client. Run `/simmesh-doctor` for diagnostics.

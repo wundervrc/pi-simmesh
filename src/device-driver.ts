@@ -33,6 +33,14 @@ interface RunOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+export interface AgentDeviceCommandOptions {
+  /**
+   * Run this JavaScript entry instead of the installed agent-device package.
+   * Tests use it to point at a temporary fake without touching node_modules.
+   */
+  agentDeviceEntry?: string;
+}
+
 function runFile(file: string, args: string[], options: RunOptions): Promise<CommandResult> {
   return new Promise((resolve) => {
     execFile(
@@ -353,7 +361,8 @@ export function buildDeviceSelectorArgs(
 async function invokeAgentDevice(
   request: ExecRequest,
   leading: string[],
-  command = request.command
+  command = request.command,
+  options: AgentDeviceCommandOptions = {}
 ): Promise<ExecResponse> {
   const args = [...leading];
   if (request.platform) args.push("--platform", request.platform);
@@ -363,7 +372,7 @@ async function invokeAgentDevice(
 
   let entry: string;
   try {
-    entry = await resolveAgentDeviceEntry();
+    entry = options.agentDeviceEntry ?? (await resolveAgentDeviceEntry());
   } catch (error) {
     return buildFailure(request.command, `Cannot resolve agent-device: ${(error as Error).message}`);
   }
@@ -665,13 +674,21 @@ export function stripAgentDeviceArgs(args: readonly string[]): string[] {
   return args.filter((arg) => arg !== "--raw");
 }
 
-async function handleScreenshot(request: ExecRequest): Promise<ExecResponse> {
+async function handleScreenshot(
+  request: ExecRequest,
+  options: AgentDeviceCommandOptions = {}
+): Promise<ExecResponse> {
   const tempFile = path.join(tmpdir(), `pi-simmesh-${randomUUID()}.png`);
   try {
     const parsed = safeArgs(request);
     if (!parsed) return buildFailure(request.command, "args must be an array of strings");
     const extra = stripAgentDeviceArgs(parsed);
-    const response = await invokeAgentDevice(request, ["screenshot", tempFile, ...extra]);
+    const response = await invokeAgentDevice(
+      request,
+      ["screenshot", tempFile, ...extra],
+      request.command,
+      options
+    );
     if (!response.ok) {
       if (!isSessionNotFound(response)) return forgetScreenshotPath(response, tempFile);
       const fallback = await nativeScreenshotFallback(request, tempFile);
@@ -817,7 +834,10 @@ async function fallbackInstall(
   return buildFailure(request.command, `No local install fallback is available for ${extension} on ${platform}`);
 }
 
-async function handleInstall(request: ExecRequest): Promise<ExecResponse> {
+async function handleInstall(
+  request: ExecRequest,
+  options: AgentDeviceCommandOptions = {}
+): Promise<ExecResponse> {
   let artifact: MaterializedArtifact;
   try {
     artifact = await materializeArtifact(request);
@@ -829,7 +849,12 @@ async function handleInstall(request: ExecRequest): Promise<ExecResponse> {
     const extra = safeArgs(request);
     if (!extra) return buildFailure(request.command, "args must be an array of strings");
     const extension = artifactExtension(artifact.file);
-    const agent = await invokeAgentDevice(request, ["install", artifact.file, ...extra]);
+    const agent = await invokeAgentDevice(
+      request,
+      ["install", artifact.file, ...extra],
+      request.command,
+      options
+    );
     if (agent.ok) return agent;
     return await fallbackInstall(request, artifact.file, extension);
   } finally {
@@ -927,17 +952,20 @@ async function handleBoot(request: ExecRequest): Promise<ExecResponse> {
   return buildFailure(request.command, `Unsupported boot platform: ${platform}`);
 }
 
-export async function runAgentDeviceCommand(request: ExecRequest): Promise<ExecResponse> {
+export async function runAgentDeviceCommand(
+  request: ExecRequest,
+  options: AgentDeviceCommandOptions = {}
+): Promise<ExecResponse> {
   const command = typeof request.command === "string" ? request.command.trim() : "";
   if (!command || !/^[a-z][a-z0-9-]*$/i.test(command)) {
     return buildFailure(command, "command must be a single agent-device command name");
   }
   const normalized = command.toLowerCase();
   if (normalized === "boot") return handleBoot(request);
-  if (normalized === "screenshot") return handleScreenshot(request);
-  if (normalized === "install") return handleInstall(request);
+  if (normalized === "screenshot") return handleScreenshot(request, options);
+  if (normalized === "install") return handleInstall(request, options);
 
   const args = safeArgs(request);
   if (!args) return buildFailure(command, "args must be an array of strings");
-  return invokeAgentDevice(request, [command, ...args], command);
+  return invokeAgentDevice(request, [command, ...args], command, options);
 }

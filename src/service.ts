@@ -48,6 +48,38 @@ interface CommandOutcome {
   stderr: string;
 }
 
+/**
+ * Path semantics for the target OS, independent of the host running the tests.
+ * systemd and launchd manifests are always POSIX; Task Scheduler manifests are
+ * always Windows.
+ */
+interface PathOps {
+  resolve: (value: string) => string;
+  dirname: (value: string) => string;
+  join: (...values: string[]) => string;
+  delimiter: string;
+}
+
+const POSIX_PATH_OPS: PathOps = {
+  resolve: (value) => path.posix.resolve(value),
+  dirname: (value) => path.posix.dirname(value),
+  join: (...values) => path.posix.join(...values),
+  delimiter: ":"
+};
+
+const WINDOWS_PATH_OPS: PathOps = {
+  resolve: (value) => path.win32.resolve(value),
+  dirname: (value) => path.win32.dirname(value),
+  join: (...values) => path.win32.join(...values),
+  delimiter: ";"
+};
+
+const HOST_PATH_OPS: PathOps = path;
+
+function pathOpsForPlatform(platform: NodeJS.Platform): PathOps {
+  return platform === "win32" ? WINDOWS_PATH_OPS : POSIX_PATH_OPS;
+}
+
 /** Resolve the built CLI entry next to the running module or in dist/. */
 export function getCliEntryPath(explicit?: string): string {
   if (explicit) return path.resolve(explicit);
@@ -58,19 +90,22 @@ export function getCliEntryPath(explicit?: string): string {
   return sibling;
 }
 
-function normalizeOptions(options: ServiceManifestOptions = {}): NormalizedOptions {
-  const homeDir = path.resolve(options.homeDir ?? homedir());
+function normalizeOptions(
+  options: ServiceManifestOptions = {},
+  ops: PathOps = HOST_PATH_OPS
+): NormalizedOptions {
+  const homeDir = ops.resolve(options.homeDir ?? homedir());
   const simmeshHome = options.simmeshHome?.trim() || process.env.SIMMESH_HOME?.trim() || undefined;
-  const configDir = simmeshHome ? path.resolve(simmeshHome) : path.join(homeDir, ".simmesh");
+  const configDir = simmeshHome ? ops.resolve(simmeshHome) : ops.join(homeDir, ".simmesh");
   return {
-    execPath: path.resolve(options.execPath ?? process.execPath),
-    cliPath: path.resolve(options.cliPath ?? getCliEntryPath()),
+    execPath: ops.resolve(options.execPath ?? process.execPath),
+    cliPath: ops.resolve(options.cliPath ?? getCliEntryPath()),
     homeDir,
     envPath: options.envPath ?? process.env.PATH ?? "",
     androidSdkRoot:
       options.androidSdkRoot === undefined ? getAndroidSdkRoot() : options.androidSdkRoot,
-    logPath: path.resolve(options.logPath ?? path.join(configDir, "daemon.log")),
-    ...(simmeshHome ? { simmeshHome: path.resolve(simmeshHome) } : {})
+    logPath: ops.resolve(options.logPath ?? ops.join(configDir, "daemon.log")),
+    ...(simmeshHome ? { simmeshHome: ops.resolve(simmeshHome) } : {})
   };
 }
 
@@ -118,16 +153,17 @@ export function buildServicePath(
   options: ServiceManifestOptions = {},
   platform: NodeJS.Platform = process.platform
 ): string {
-  const normalized = normalizeOptions(options);
-  const entries: string[] = [path.dirname(normalized.execPath)];
+  const ops = pathOpsForPlatform(platform);
+  const normalized = normalizeOptions(options, ops);
+  const entries: string[] = [ops.dirname(normalized.execPath)];
   if (normalized.androidSdkRoot) {
-    entries.push(path.join(normalized.androidSdkRoot, "platform-tools"));
-    entries.push(path.join(normalized.androidSdkRoot, "emulator"));
+    entries.push(ops.join(normalized.androidSdkRoot, "platform-tools"));
+    entries.push(ops.join(normalized.androidSdkRoot, "emulator"));
   }
   if (platform === "darwin") entries.push("/opt/homebrew/bin", "/usr/local/bin");
   if (platform === "linux") entries.push("/usr/local/bin", "/usr/bin", "/bin");
   if (normalized.envPath) {
-    entries.push(...normalized.envPath.split(path.delimiter).filter(Boolean));
+    entries.push(...normalized.envPath.split(ops.delimiter).filter(Boolean));
   }
   const seen = new Set<string>();
   const result: string[] = [];
@@ -136,16 +172,22 @@ export function buildServicePath(
     seen.add(entry);
     result.push(entry);
   }
-  return result.join(path.delimiter);
+  return result.join(ops.delimiter);
 }
 
 export function systemdUnitPath(homeDir: string = homedir()): string {
-  return path.join(path.resolve(homeDir), ".config", "systemd", "user", `${SERVICE_NAME}.service`);
+  return path.posix.join(
+    path.posix.resolve(homeDir),
+    ".config",
+    "systemd",
+    "user",
+    `${SERVICE_NAME}.service`
+  );
 }
 
 export function launchAgentPlistPath(homeDir: string = homedir()): string {
-  return path.join(
-    path.resolve(homeDir),
+  return path.posix.join(
+    path.posix.resolve(homeDir),
     "Library",
     "LaunchAgents",
     `${LAUNCH_AGENT_LABEL}.plist`
@@ -153,7 +195,7 @@ export function launchAgentPlistPath(homeDir: string = homedir()): string {
 }
 
 export function buildSystemdUnit(options: ServiceManifestOptions = {}): string {
-  const normalized = normalizeOptions(options);
+  const normalized = normalizeOptions(options, POSIX_PATH_OPS);
   const envPath = buildServicePath(options, "linux");
   const environment = [`Environment="PATH=${envPath}"`];
   if (normalized.simmeshHome) environment.push(`Environment="SIMMESH_HOME=${normalized.simmeshHome}"`);
@@ -179,7 +221,7 @@ export function buildSystemdUnit(options: ServiceManifestOptions = {}): string {
 }
 
 export function buildLaunchAgentPlist(options: ServiceManifestOptions = {}): string {
-  const normalized = normalizeOptions(options);
+  const normalized = normalizeOptions(options, POSIX_PATH_OPS);
   const envPath = buildServicePath(options, "darwin");
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -225,14 +267,14 @@ export function buildLaunchAgentPlist(options: ServiceManifestOptions = {}): str
 }
 
 export function buildWindowsTaskCommand(options: ServiceManifestOptions = {}): string {
-  const normalized = normalizeOptions(options);
+  const normalized = normalizeOptions(options, WINDOWS_PATH_OPS);
   return `"${normalized.execPath}" "${normalized.cliPath}" daemon`;
 }
 
 export function windowsTaskXmlPath(options: ServiceManifestOptions = {}): string {
-  const normalized = normalizeOptions(options);
-  const directory = normalized.simmeshHome ?? path.join(normalized.homeDir, ".simmesh");
-  return path.join(directory, `${SERVICE_NAME}-task.xml`);
+  const normalized = normalizeOptions(options, WINDOWS_PATH_OPS);
+  const directory = normalized.simmeshHome ?? path.win32.join(normalized.homeDir, ".simmesh");
+  return path.win32.join(directory, `${SERVICE_NAME}-task.xml`);
 }
 
 /**
@@ -241,7 +283,7 @@ export function windowsTaskXmlPath(options: ServiceManifestOptions = {}): string
  * window that otherwise flashes at logon.
  */
 export function buildWindowsTaskXml(options: ServiceManifestOptions = {}): string {
-  const normalized = normalizeOptions(options);
+  const normalized = normalizeOptions(options, WINDOWS_PATH_OPS);
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',

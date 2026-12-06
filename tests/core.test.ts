@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   addInboundToken,
   generateToken,
@@ -208,7 +206,10 @@ test("background service manifests include restart policy, logs and PATH", () =>
   assert.match(unit, /Environment="PATH=\/opt\/node\/bin:[^"]*Android\/Sdk\/platform-tools[^"]*"/);
   // systemd parses WorkingDirectory itself, so quoting the path breaks it.
   assert.match(unit, /^WorkingDirectory=\/home\/tester$/m);
-  assert.equal(systemdUnitPath("/home/tester"), path.join("/home/tester", ".config", "systemd", "user", "pi-simmesh.service"));
+  assert.equal(
+    systemdUnitPath("/home/tester"),
+    path.posix.join("/home/tester", ".config", "systemd", "user", "pi-simmesh.service")
+  );
 
   const unitWithHome = buildSystemdUnit({ ...options, simmeshHome: "/home/tester/.simmesh" });
   assert.ok(unitWithHome.includes('Environment="SIMMESH_HOME=/home/tester/.simmesh"'));
@@ -225,23 +226,34 @@ test("background service manifests include restart policy, logs and PATH", () =>
   assert.ok(plist.includes("/opt/pi-simmesh/dist/cli.js"));
   assert.equal(
     launchAgentPlistPath("/home/tester"),
-    path.join("/home/tester", "Library", "LaunchAgents", "io.wundervrc.pi-simmesh.plist")
+    path.posix.join("/home/tester", "Library", "LaunchAgents", "io.wundervrc.pi-simmesh.plist")
   );
 
   const plistWithHome = buildLaunchAgentPlist({ ...options, simmeshHome: "/home/tester/.simmesh" });
   assert.ok(plistWithHome.includes("<key>SIMMESH_HOME</key>"));
 
-  const xml = buildWindowsTaskXml(options);
+  const windowsOptions = {
+    execPath: "C:\\Program Files\\nodejs\\node.exe",
+    cliPath: "C:\\pi-simmesh\\dist\\cli.js",
+    homeDir: "C:\\Users\\tester",
+    envPath: "C:\\Windows\\System32",
+    androidSdkRoot: "C:\\Users\\tester\\Android\\Sdk",
+    simmeshHome: "C:\\Users\\tester\\.simmesh"
+  };
+  const xml = buildWindowsTaskXml(windowsOptions);
   assert.ok(xml.includes("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
   assert.ok(xml.includes("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
   assert.ok(xml.includes("<RestartOnFailure>"));
   assert.ok(xml.includes("<Hidden>true</Hidden>"));
-  assert.ok(xml.includes("/opt/pi-simmesh/dist/cli.js"));
-  assert.ok(xml.includes("<WorkingDirectory>/home/tester</WorkingDirectory>"));
+  assert.ok(xml.includes("C:\\pi-simmesh\\dist\\cli.js"));
+  assert.ok(xml.includes("<WorkingDirectory>C:\\Users\\tester</WorkingDirectory>"));
 
-  const task = buildWindowsTaskCreateArgs(options);
-  assert.deepEqual(task, ["/Create", "/TN", "pi-simmesh", "/XML", windowsTaskXmlPath(options), "/F"]);
-  assert.equal(windowsTaskXmlPath(options), "/home/tester/.simmesh/pi-simmesh-task.xml");
+  const task = buildWindowsTaskCreateArgs(windowsOptions);
+  assert.deepEqual(task, ["/Create", "/TN", "pi-simmesh", "/XML", windowsTaskXmlPath(windowsOptions), "/F"]);
+  assert.equal(
+    windowsTaskXmlPath(windowsOptions),
+    path.win32.join("C:\\Users\\tester\\.simmesh", "pi-simmesh-task.xml")
+  );
 });
 
 test("doctor formats a short fix for every failing check", () => {
@@ -364,12 +376,12 @@ test("remote exec policy allows --raw and rejects bare install artifact names", 
 });
 
 /**
- * Write a fake agent-device bin that records argv and writes a tiny PNG. The
- * real package.json stays in place so the src/ lookup still resolves.
+ * Write a fake agent-device script that records argv and writes a tiny PNG.
+ * It lives in the OS temp dir; the installed package in node_modules is never
+ * touched, so a test failure cannot destroy the real agent-device install.
  */
 async function writeFakeAgentDevice(directory: string): Promise<string> {
-  const packageDir = path.join(directory, "node_modules", "agent-device");
-  const bin = path.join(packageDir, "bin", "agent-device.mjs");
+  const bin = path.join(directory, "agent-device.mjs");
   const script = [
     "import { writeFileSync } from 'node:fs';",
     "const args = process.argv.slice(2);",
@@ -378,48 +390,36 @@ async function writeFakeAgentDevice(directory: string): Promise<string> {
     "if (target && target.endsWith('.png')) writeFileSync(target, Buffer.from('iVBORw0KGgo='));",
     "process.stdout.write(JSON.stringify({ success: true, data: {} }));"
   ].join("\n");
-  await mkdir(path.join(packageDir, "bin"), { recursive: true });
   await writeFile(bin, script);
-  // Pin the manifest so the device selectors do not depend on the real one.
-  await writeFile(
-    path.join(packageDir, "package.json"),
-    JSON.stringify({ name: "agent-device", bin: { "agent-device": "bin/agent-device.mjs" } })
-  );
   return bin;
 }
 
 test("screenshot strips --raw before invoking agent-device", async (t) => {
-  // agent-device is located from the pi-simmesh module tree, so the fake must
-  // sit in a parent of this test file and not in the scratch cwd. Device
-  // discovery never imports it, so the suite still loads with the real one.
-  const directory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  // Keep the record out of the tree so a crash cannot leave it behind.
-  // Keep the record out of the tree so a crash cannot leave it behind.
+  // Keep both the fake entry and its argv record in the OS temp dir so the
+  // installed agent-device package is never overwritten or deleted.
+  const directory = await mkdtemp(path.join(tmpdir(), "pi-simmesh-agent-device-"));
   const capture = path.join(tmpdir(), "pi-simmesh-agent-device-capture.json");
-  const previousCwd = process.cwd();
   const previousCapture = process.env.PI_SIMMESH_TEST_CAPTURE;
-  assert.equal(existsSync(path.join(directory, "node_modules", "agent-device", "package.json")), true);
-  await writeFakeAgentDevice(directory);
-  process.chdir(directory);
+  const entry = await writeFakeAgentDevice(directory);
   process.env.PI_SIMMESH_TEST_CAPTURE = capture;
   t.after(async () => {
-    process.chdir(previousCwd);
     if (previousCapture === undefined) delete process.env.PI_SIMMESH_TEST_CAPTURE;
     else process.env.PI_SIMMESH_TEST_CAPTURE = previousCapture;
     await rm(capture, { force: true });
-    // Put the real bin and manifest back so later tests keep working.
-    await rm(path.join(directory, "node_modules", "agent-device", "bin"), { recursive: true, force: true });
-    await rm(path.join(directory, "node_modules", "agent-device", "package.json"), { force: true });
+    await rm(directory, { recursive: true, force: true });
   });
 
   assert.deepEqual(stripAgentDeviceArgs(["--raw", "-i"]), ["-i"]);
   assert.deepEqual(stripAgentDeviceArgs(["a", "b"]), ["a", "b"]);
 
-  const response = await runAgentDeviceCommand({
-    command: "screenshot",
-    platform: "android",
-    args: ["--raw", "-i"]
-  });
+  const response = await runAgentDeviceCommand(
+    {
+      command: "screenshot",
+      platform: "android",
+      args: ["--raw", "-i"]
+    },
+    { agentDeviceEntry: entry }
+  );
   assert.equal(response.ok, true, response.error);
 
   // The fake exits 0 and writes no PNG, so assert on its argv record.

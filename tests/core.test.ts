@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   addInboundToken,
   generateToken,
@@ -15,10 +17,12 @@ import {
   buildDeviceSelectorArgs,
   getAndroidSdkRoot,
   resolveAgentDeviceEntry,
+  runAgentDeviceCommand,
+  stripAgentDeviceArgs,
   unsafeZipEntry
 } from "../src/device-driver.js";
 import { formatDoctorReport } from "../src/doctor.js";
-import { checkRemoteExecPolicy, enforceRemoteExecPolicy } from "../src/exec-policy.js";
+import { checkRemoteExecPolicy, enforceRemoteExecPolicy, SAFE_FLAGS } from "../src/exec-policy.js";
 import { classifyIp } from "../src/network.js";
 import { PairingManager } from "../src/pairing.js";
 import {
@@ -332,4 +336,96 @@ test("remote exec policy confines commands, flags and artifacts", async (t) => {
     checkRemoteExecPolicy({ command: "press", args: ["--force"] }, uploads)?.message ?? "",
     /not allowed/
   );
+});
+
+test("remote exec policy allows --raw and rejects bare install artifact names", async (t) => {
+  const uploads = await mkdtemp(path.join(tmpdir(), "pi-simmesh-policy-raw-"));
+  t.after(async () => {
+    await rm(uploads, { recursive: true, force: true });
+  });
+
+  assert.equal(SAFE_FLAGS.has("--raw"), true);
+  assert.equal(checkRemoteExecPolicy({ command: "screenshot", args: ["--raw"] }, uploads), null);
+  assert.equal(checkRemoteExecPolicy({ command: "screenshot", args: ["--raw", "-i"] }, uploads), null);
+  assert.match(
+    checkRemoteExecPolicy({ command: "screenshot", args: ["--rawx"] }, uploads)?.message ?? "",
+    /not allowed/
+  );
+
+  // install would open the first argument as a file, so a bare artifact name
+  // must be rejected just like a relative path.
+  const bareApp = checkRemoteExecPolicy({ command: "install", args: ["Foo.app"] }, uploads);
+  assert.equal(bareApp?.status, 403);
+  assert.match(bareApp?.message ?? "", /uploaded artifact/);
+  assert.equal(checkRemoteExecPolicy({ command: "install", args: ["evil.apk"] }, uploads)?.status, 403);
+  assert.equal(checkRemoteExecPolicy({ command: "install", args: ["My App.ipa"] }, uploads)?.status, 403);
+  assert.equal(checkRemoteExecPolicy({ command: "install", args: ["Build.zip"] }, uploads)?.status, 403);
+  assert.equal(checkRemoteExecPolicy({ command: "snapshot", args: ["Foo.app"] }, uploads), null);
+});
+
+/**
+ * Write a fake agent-device bin that records argv and writes a tiny PNG. The
+ * real package.json stays in place so the src/ lookup still resolves.
+ */
+async function writeFakeAgentDevice(directory: string): Promise<string> {
+  const packageDir = path.join(directory, "node_modules", "agent-device");
+  const bin = path.join(packageDir, "bin", "agent-device.mjs");
+  const script = [
+    "import { writeFileSync } from 'node:fs';",
+    "const args = process.argv.slice(2);",
+    "if (process.env.PI_SIMMESH_TEST_CAPTURE) writeFileSync(process.env.PI_SIMMESH_TEST_CAPTURE, JSON.stringify(args));",
+    "const target = args[0] === 'screenshot' ? args[1] : undefined;",
+    "if (target && target.endsWith('.png')) writeFileSync(target, Buffer.from('iVBORw0KGgo='));",
+    "process.stdout.write(JSON.stringify({ success: true, data: {} }));"
+  ].join("\n");
+  await mkdir(path.join(packageDir, "bin"), { recursive: true });
+  await writeFile(bin, script);
+  // Pin the manifest so the device selectors do not depend on the real one.
+  await writeFile(
+    path.join(packageDir, "package.json"),
+    JSON.stringify({ name: "agent-device", bin: { "agent-device": "bin/agent-device.mjs" } })
+  );
+  return bin;
+}
+
+test("screenshot strips --raw before invoking agent-device", async (t) => {
+  // agent-device is located from the pi-simmesh module tree, so the fake must
+  // sit in a parent of this test file and not in the scratch cwd. Device
+  // discovery never imports it, so the suite still loads with the real one.
+  const directory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  // Keep the record out of the tree so a crash cannot leave it behind.
+  // Keep the record out of the tree so a crash cannot leave it behind.
+  const capture = path.join(tmpdir(), "pi-simmesh-agent-device-capture.json");
+  const previousCwd = process.cwd();
+  const previousCapture = process.env.PI_SIMMESH_TEST_CAPTURE;
+  assert.equal(existsSync(path.join(directory, "node_modules", "agent-device", "package.json")), true);
+  await writeFakeAgentDevice(directory);
+  process.chdir(directory);
+  process.env.PI_SIMMESH_TEST_CAPTURE = capture;
+  t.after(async () => {
+    process.chdir(previousCwd);
+    if (previousCapture === undefined) delete process.env.PI_SIMMESH_TEST_CAPTURE;
+    else process.env.PI_SIMMESH_TEST_CAPTURE = previousCapture;
+    await rm(capture, { force: true });
+    // Put the real bin and manifest back so later tests keep working.
+    await rm(path.join(directory, "node_modules", "agent-device", "bin"), { recursive: true, force: true });
+    await rm(path.join(directory, "node_modules", "agent-device", "package.json"), { force: true });
+  });
+
+  assert.deepEqual(stripAgentDeviceArgs(["--raw", "-i"]), ["-i"]);
+  assert.deepEqual(stripAgentDeviceArgs(["a", "b"]), ["a", "b"]);
+
+  const response = await runAgentDeviceCommand({
+    command: "screenshot",
+    platform: "android",
+    args: ["--raw", "-i"]
+  });
+  assert.equal(response.ok, true, response.error);
+
+  // The fake exits 0 and writes no PNG, so assert on its argv record.
+  const argv = JSON.parse(await readFile(capture, "utf8")) as string[];
+  assert.equal(argv[0], "screenshot");
+  assert.equal(argv.includes("--raw"), false);
+  assert.equal(argv.includes("-i"), true);
+  assert.match(path.basename(argv[1] ?? ""), /^pi-simmesh-[0-9a-f-]+\.png$/);
 });

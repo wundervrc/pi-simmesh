@@ -20,7 +20,7 @@ export const REMOTE_EXEC_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 /** Flags that are harmless to pass through to agent-device. */
-export const SAFE_FLAGS: ReadonlySet<string> = new Set(["-i", "--settle"]);
+export const SAFE_FLAGS: ReadonlySet<string> = new Set(["-i", "--settle", "--raw"]);
 
 const ARTIFACT_EXTENSIONS = new Set([".apk", ".ipa", ".app", ".app.zip"]);
 
@@ -68,6 +68,15 @@ function isPathLikeArg(value: string): boolean {
   }
   // "com.example.app" is a bundle id, while "evil.apk" is a relative file.
   return isArtifactPath(value) && (/[\\/]/.test(value) || /\.(apk|ipa|app\.zip)$/i.test(value));
+}
+
+/**
+ * A bare name that names an install artifact (evil.apk, Foo.app, App.ipa).
+ * install would open it as a local file, so it must never pass remote policy.
+ */
+function isBareArtifactName(value: string): boolean {
+  if (value.includes("://") || /[\\/]/.test(value)) return false;
+  return /\.(apk|ipa|app|zip)$/i.test(value);
 }
 
 function isInsideUploads(value: string, uploadsDir: string): boolean {
@@ -128,6 +137,11 @@ export function checkRemoteExecPolicy(request: ExecRequest, uploadsDir: string):
       // Plain values (URLs, refs, text, swipe directions) are fine. Only a
       // filesystem-looking argument must point at an uploaded artifact.
       if (isPathLikeArg(arg) && !isInsideUploads(arg, uploadsDir)) {
+        return { status: 403, message: `arg ${arg} is not an uploaded artifact path` };
+      }
+      // install opens its first argument as a file, so a bare Foo.app or
+      // Foo.apk must be an uploaded artifact too.
+      if (command === "install" && isBareArtifactName(arg) && !isInsideUploads(arg, uploadsDir)) {
         return { status: 403, message: `arg ${arg} is not an uploaded artifact path` };
       }
     }

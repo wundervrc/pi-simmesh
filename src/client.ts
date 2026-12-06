@@ -473,7 +473,9 @@ export class SimmeshClient {
               ...loopbackHeaders,
               "Content-Type": "application/octet-stream",
               "Content-Length": String(size),
-              "X-Simmesh-Filename": path.basename(requestedPath)
+              // HTTP headers are ByteStrings. Percent-encode so a non-ASCII
+              // filename such as 应用.apk never throws in fetch.
+              "X-Simmesh-Filename": encodeURIComponent(path.basename(requestedPath))
             },
             body: createReadStream(requestedPath) as unknown as RequestInit["body"],
             duplex: "half"

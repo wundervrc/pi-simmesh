@@ -88,6 +88,20 @@ function sanitizeFilename(value: unknown): string {
   return safe || "upload.bin";
 }
 
+/**
+ * The client sends X-Simmesh-Filename percent-encoded because HTTP headers
+ * only carry Latin-1. A legacy or hand-written client may send plain text, so
+ * a malformed escape falls back to the raw header instead of failing.
+ */
+function decodeUploadFilename(value: unknown): string {
+  if (typeof value !== "string") return "";
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function decodeBase64(value: string): Buffer {
   const cleaned = value.replace(/\s+/g, "");
   if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
@@ -125,6 +139,8 @@ export interface SimmeshDaemonOptions {
   settings?: Partial<SecuritySettings>;
   /** Test seam for source classification. Production uses the socket address. */
   sourceClassOverride?: SourceClass | ((req: http.IncomingMessage) => SourceClass);
+  /** Test seam that receives the decoded filename and bytes of every streamed upload. */
+  uploadSink?: (filename: string, content: Buffer) => void;
   log?: (message: string) => void;
 }
 
@@ -775,7 +791,8 @@ export class SimmeshDaemon {
    * disk with a byte counter so a multi-gigabyte artifact never sits in RAM.
    */
   private async streamUpload(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const filename = sanitizeFilename(req.headers["x-simmesh-filename"]);
+    const requestedName = decodeUploadFilename(req.headers["x-simmesh-filename"]);
+    const filename = sanitizeFilename(requestedName);
     const { uploadId, target } = await this.prepareUploadTarget(filename);
     const declared = Number(req.headers["content-length"] ?? Number.NaN);
     if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
@@ -785,6 +802,7 @@ export class SimmeshDaemon {
     let received = 0;
     let tooLarge = false;
     let failure: string | null = null;
+    const sinkChunks: Buffer[] = [];
     const out = createWriteStream(target, { mode: 0o600, flags: "wx" });
     // Keep a listener attached so an asynchronous disk error can never crash
     // the daemon as an unhandled "error" event.
@@ -795,6 +813,7 @@ export class SimmeshDaemon {
       for await (const chunk of req) {
         if (failure) break;
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
+        if (this.options.uploadSink) sinkChunks.push(buffer);
         received += buffer.length;
         if (received > MAX_UPLOAD_BYTES) {
           tooLarge = true;
@@ -837,6 +856,7 @@ export class SimmeshDaemon {
       throw new HttpError(400, "Upload body is empty");
     }
 
+    if (this.options.uploadSink) this.options.uploadSink(requestedName, Buffer.concat(sinkChunks));
     const payload: UploadResponse = { uploadId, path: target };
     sendJson(res, 200, payload);
   }

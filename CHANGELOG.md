@@ -9,6 +9,7 @@ All notable changes to pi-simmesh. Format follows Keep a Changelog.
 - Shared remote exec policy (`src/exec-policy.ts`) now guards both `/api/v1/exec` and the daemon HTTP `/mcp` endpoint: catalog allowlist, platform validation, no leading `-` in `device`/`session`, safe flags only, no `appPath`, and artifacts confined to `~/.simmesh/uploads`.
 - Admin routes and loopback pairing require `X-Simmesh-Local-Secret`; a paired bearer token can no longer unlock them. The secret is only sent to the local daemon's exact port.
 - Any request carrying an `Origin` header is rejected with HTTP 403, closing DNS rebinding on loopback and remote sources.
+- A bare artifact name such as `Foo.app` is rejected on remote `install`; only an uploaded artifact path passes.
 - `pi-simmesh status` redacts `localSecret`.
 
 ### Fixed
@@ -22,7 +23,9 @@ All notable changes to pi-simmesh. Format follows Keep a Changelog.
 ### Added
 
 - `pi-simmesh doctor` and `/simmesh-doctor` one-command health check.
-- Streaming `application/octet-stream` uploads with a 15-minute sweep.
+- Streaming `application/octet-stream` uploads with a 15-minute sweep. The client percent-encodes `X-Simmesh-Filename` so a non-ASCII name such as `应用.apk` uploads without a ByteString error.
+- `--raw` passes remote policy and keeps the original screenshot on macOS by skipping the `sips` downscale.
+- GitHub Actions CI on Linux, macOS and Windows with Node 22, plus `SECURITY.md` and tests for the upload and policy paths.
 - Device discovery runs `simctl`, `adb` and `emulator` concurrently, with short caches for environment, agent-device and device lists.
 - macOS screenshots above 400 KB are resized to 1280px with `sips` (pass `--raw` to keep them).
 - Optional peer dependencies and `CHANGELOG.md` in the published package.

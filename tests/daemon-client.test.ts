@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -17,6 +17,9 @@ interface Harness {
   port: number;
   daemon: SimmeshDaemon;
   localSecret: string;
+  /** Decoded filename and bytes of every streamed upload. */
+  uploads: string[];
+  uploaded: Buffer[];
   url(pathname: string): string;
 }
 
@@ -33,10 +36,16 @@ async function createHarness(t: TestContext, options: HarnessOptions = {}): Prom
   const config = await loadConfig();
   await saveConfig(config);
 
+  const uploads: string[] = [];
+  const uploaded: Buffer[] = [];
   const daemon = new SimmeshDaemon({
     port: 0,
     settings: options.settings,
-    sourceClassOverride: options.classify ? (req) => options.classify?.(req.url ?? "/") ?? "loopback" : undefined
+    sourceClassOverride: options.classify ? (req) => options.classify?.(req.url ?? "/") ?? "loopback" : undefined,
+    uploadSink: (filename, content) => {
+      uploads.push(filename);
+      uploaded.push(content);
+    }
   });
   const started = await daemon.start();
   const port = started.port;
@@ -56,6 +65,8 @@ async function createHarness(t: TestContext, options: HarnessOptions = {}): Prom
     port,
     daemon,
     localSecret,
+    uploads,
+    uploaded,
     url: (pathname: string) => `http://127.0.0.1:${port}${pathname}`
   };
 }
@@ -760,6 +771,46 @@ test("HTTP MCP enforces the remote exec policy and stays local-only", async (t) 
   };
   assert.deepEqual(devicesBody.peers, []);
   assert.equal(devicesBody.all.every((device) => device.hostPeer === "local"), true);
+});
+
+test("SimmeshClient streams a non-ASCII .apk filename to a live peer", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: false, requirePinOther: false },
+    classify: (reqUrl) => (reqUrl.startsWith("/api/v1/code/generate") ? "loopback" : "tailscale")
+  });
+
+  // A loopback pairing hands the client a real bearer token for this peer.
+  const config = await loadConfig();
+  config.settings.port = harness.port;
+  await saveConfig(config);
+  const client = new SimmeshClient();
+  const paired = await client.pairWithPeer({ address: "127.0.0.1", port: harness.port });
+
+  const source = await mkdtemp(path.join(tmpdir(), "pi-simmesh-upload-"));
+  const artifact = path.join(source, "应用.apk");
+  const contents = Buffer.from("streamed apk bytes from the client");
+  await writeFile(artifact, contents);
+  t.after(async () => {
+    await rm(source, { recursive: true, force: true });
+  });
+
+  // Whatever the install itself does on this host, the upload happens first.
+  const response = await client.execOnPeer(paired.peer.name, { command: "install", args: [artifact] });
+  assert.equal(response.error?.includes("Peer did not return an upload path"), false);
+
+  // The daemon decoded the percent-encoded header back to the real name.
+  assert.deepEqual(harness.uploads, ["应用.apk"]);
+
+  // A remote install deletes its upload, so compare against the sink copy.
+  assert.equal(harness.uploaded.length, 1);
+  assert.deepEqual(harness.uploaded[0], contents);
+
+  // A missing artifact is reported before the client ever dials out.
+  await assert.rejects(
+    () => client.execOnPeer(paired.peer.name, { command: "install", args: [path.join(source, "missing.apk")] }),
+    /Artifact does not exist/
+  );
+  assert.equal(paired.peer.port, harness.port);
 });
 
 test("octet-stream uploads stream to disk and keep the JSON form working", async (t) => {

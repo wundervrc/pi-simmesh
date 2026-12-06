@@ -22,6 +22,12 @@ Discover and control iOS simulators and Android emulators across machines over T
 pi install npm:pi-simmesh
 ```
 
+Install straight from GitHub to track the latest commit:
+
+```bash
+pi install git:github.com/wundervrc/pi-simmesh
+```
+
 The package registers the `simmesh` tool, the `/simmesh-*` commands and the `simmesh` skill. The daemon starts with Pi by default.
 
 To use the CLI and standalone MCP server without Pi:
@@ -92,7 +98,7 @@ Defaults:
 
 - Tailscale-only mode is on. LAN and external clients receive HTTP 403.
 - A pairing PIN is required for Tailscale, LAN and external clients.
-- Every data route (`/api/v1/devices`, `/api/v1/exec`, `/api/v1/upload`) requires `Authorization: Bearer <token>`. Being on loopback is never enough by itself.
+- Every data route (`/api/v1/devices`, `/api/v1/exec`, `/api/v1/upload`) requires a bearer token, or the local secret from loopback. `authorizeProtected` accepts `X-Simmesh-Local-Secret` only when the socket address is loopback, and the client sends that secret only to the daemon's own port.
 - Admin routes (`/api/v1/settings`, `/api/v1/code/generate`, `/api/v1/tokens/revoke`, `/api/v1/shutdown`) and loopback pairing require the per-process `X-Simmesh-Local-Secret` value written to `daemon.json`. A paired bearer token is deliberately rejected there, and the secret is only sent to the local daemon's own port, never to arbitrary loopback ports such as SSH tunnels.
 - Any request carrying an `Origin` header is rejected with HTTP 403, from loopback or remote, which closes DNS rebinding even when pairing PINs are turned off.
 - Loopback requests carrying `X-Forwarded-For`, `Forwarded`, `X-Real-IP` or any `Tailscale-User-*` header are rejected with HTTP 403 to block CSRF and proxy bypass.
@@ -143,11 +149,11 @@ The same actions are available from `/simmesh-service`, from `/simmesh service` 
 
 Linux writes a systemd user unit to `~/.config/systemd/user/pi-simmesh.service` and enables it. macOS writes a LaunchAgent to `~/Library/LaunchAgents/io.wundervrc.pi-simmesh.plist` and loads it for the current user. Windows creates a per-user logon Scheduled Task named `pi-simmesh`. The service runs the current Node binary with `dist/cli.js daemon`. Linux and macOS restart it on failure.
 
-Admin routes for code generation, settings, token revocation and shutdown only accept loopback clients and need `X-Simmesh-Local-Secret`. `/api/v1/peers` stays loopback-only and accepts the local secret or a paired bearer token. `/api/v1/devices`, `/api/v1/exec` and `/api/v1/upload` always need a bearer token.
+Admin routes for code generation, settings, token revocation and shutdown only accept loopback clients and need `X-Simmesh-Local-Secret`. `/api/v1/peers` stays loopback-only and accepts the local secret or a paired bearer token. `/api/v1/devices`, `/api/v1/exec` and `/api/v1/upload` need a bearer token from remote sources and a bearer token, or the local secret from loopback.
 
-Remote `/api/v1/exec` callers are limited to the `simmesh` command catalog plus `boot` and `install`. `platform` must be a known platform, `device` and `session` may not start with `-`, `args` may not start with `-` except `-i` and `--settle`, `appPath` is rejected, and filesystem paths in `args` plus `artifactPath` must point at uploaded artifacts inside the private uploads directory. The same policy is enforced by the daemon HTTP `/mcp` endpoint, which always forces `peer: "local"`, so a remote MCP caller cannot pivot through this host to another peer or install a local path.
+Remote `/api/v1/exec` callers are limited to the `simmesh` command catalog plus `boot` and `install`. `platform` must be a known platform, `device` and `session` may not start with `-`, `args` may not start with `-` except `-i`, `--settle` and `--raw`, `appPath` is rejected, and filesystem paths in `args` plus `artifactPath` must point at uploaded artifacts inside the private uploads directory. A bare artifact name such as `Foo.app` is treated as a path on `install` and rejected unless it names an upload. The same policy is enforced by the daemon HTTP `/mcp` endpoint, which always forces `peer: "local"`, so a remote MCP caller cannot pivot through this host to another peer or install a local path.
 
-Uploads are streamed to disk. A `.apk` or `.ipa` is sent as `Content-Type: application/octet-stream` with `X-Simmesh-Filename`, so a large artifact never sits in memory; the JSON `{ filename, dataBase64 }` form still works. A sweep removes stale uploads every 15 minutes.
+Uploads are streamed to disk. A `.apk` or `.ipa` is sent as `Content-Type: application/octet-stream` with a percent-encoded `X-Simmesh-Filename`, so a large artifact never sits in memory and a non-ASCII name survives the header. The JSON `{ filename, dataBase64 }` form still works. A sweep removes stale uploads every 15 minutes.
 
 ## CLI
 

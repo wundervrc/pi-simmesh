@@ -656,11 +656,21 @@ async function nativeScreenshotFallback(
   }
 }
 
+/**
+ * --raw is a pi-simmesh switch that controls sips downscaling. agent-device
+ * does not define it, so keep it in request.args for optimizeScreenshot and
+ * remove it before the child process runs.
+ */
+export function stripAgentDeviceArgs(args: readonly string[]): string[] {
+  return args.filter((arg) => arg !== "--raw");
+}
+
 async function handleScreenshot(request: ExecRequest): Promise<ExecResponse> {
   const tempFile = path.join(tmpdir(), `pi-simmesh-${randomUUID()}.png`);
   try {
-    const extra = safeArgs(request);
-    if (!extra) return buildFailure(request.command, "args must be an array of strings");
+    const parsed = safeArgs(request);
+    if (!parsed) return buildFailure(request.command, "args must be an array of strings");
+    const extra = stripAgentDeviceArgs(parsed);
     const response = await invokeAgentDevice(request, ["screenshot", tempFile, ...extra]);
     if (!response.ok) {
       if (!isSessionNotFound(response)) return forgetScreenshotPath(response, tempFile);

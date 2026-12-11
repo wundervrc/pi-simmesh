@@ -2,6 +2,16 @@
 
 All notable changes to pi-simmesh. Format follows Keep a Changelog.
 
+## Unreleased
+
+### Security
+
+- Remote callers get their own agent-device session namespace: their session names are prefixed with `remote-` (no name means `remote`), so they cannot drive or close a session the local user opened.
+
+### Fixed
+
+- `stopLocalDaemon` only clears `daemon.json` when the recorded port refuses connections. A hung daemon is sent SIGTERM when `/api/v1/info` reports its PID, or, if that times out, when the PID's command line is still this package's daemon.
+
 ## 0.1.0 - 2026-12-06
 
 ### Security

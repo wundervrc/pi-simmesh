@@ -25,7 +25,8 @@ import {
   enforceRemoteExecPolicy,
   REMOTE_PLATFORM_VALUES,
   resolveRemotePlatform,
-  SAFE_FLAGS
+  SAFE_FLAGS,
+  scopeRemoteSession
 } from "../src/exec-policy.js";
 import { classifyIp } from "../src/network.js";
 import { PairingManager } from "../src/pairing.js";
@@ -514,4 +515,20 @@ test("remote platform must resolve to a simulator or emulator", () => {
   ]) {
     assert.match(String(resolved(request)), /platform is required for remote callers/, JSON.stringify(request));
   }
+});
+
+test("remote session names are scoped away from local sessions", () => {
+  const scoped = (session?: string) => {
+    const request: ExecRequest = { command: "snapshot" };
+    if (session !== undefined) request.session = session;
+    scopeRemoteSession(request);
+    return request.session;
+  };
+  assert.equal(scoped(), "remote");
+  assert.equal(scoped(""), "remote");
+  assert.equal(scoped("default"), "remote-default");
+  assert.equal(scoped("my-app"), "remote-my-app");
+  // Names already in the remote namespace (e.g. echoed back by open) stay put.
+  assert.equal(scoped("remote"), "remote");
+  assert.equal(scoped("remote-my-app"), "remote-my-app");
 });

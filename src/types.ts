@@ -116,6 +116,8 @@ export interface NodeInfo {
   tailscaleIp: string | null;
   requirePin: boolean;
   sourceClass: SourceClass;
+  /** Daemon process id; only reported to loopback callers. */
+  pid?: number;
 }
 
 export interface PairResponse {

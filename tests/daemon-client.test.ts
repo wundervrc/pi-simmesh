@@ -169,6 +169,7 @@ test("pairing with PIN rejects missing and wrong codes, accepts one use and lock
   assert.equal(infoBody.requirePin, true);
   assert.equal(infoBody.sourceClass, "tailscale");
   assert.equal(typeof infoBody.nodeId, "string");
+  assert.equal(infoBody.pid, undefined, "the daemon pid is only reported to loopback callers");
 
   const missing = await request(harness.url("/api/v1/pair"), { body: { peerName: "caller" } });
   assert.equal(missing.status, 401);
@@ -1006,6 +1007,108 @@ test("stopLocalDaemon never signals a stale PID from daemon.json", async (t) => 
   assert.equal(bystander.signalCode, null);
   assert.doesNotThrow(() => process.kill(bystander.pid as number, 0));
   assert.equal(await readDaemonState(), null);
+});
+
+test("/api/v1/info reports the daemon pid to loopback callers", async (t) => {
+  const harness = await createHarness(t);
+  const info = await request(harness.url("/api/v1/info"));
+  assert.equal(info.status, 200);
+  assert.equal(asRecord(info.body).pid, process.pid);
+});
+
+async function withStopFixture(
+  t: TestContext,
+  argv: string[],
+  respond: ((port: number) => import("node:net").Server) | null
+): Promise<{ child: ReturnType<typeof spawn>; port: number; exited: Promise<void> }> {
+  const dir = await mkdtemp(path.join(tmpdir(), "pi-simmesh-stop-"));
+  const previousHome = process.env.SIMMESH_HOME;
+  process.env.SIMMESH_HOME = dir;
+  await saveConfig(await loadConfig());
+
+  const child = spawn(process.execPath, argv, { stdio: "ignore" });
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  const port = await unusedPort();
+  const server = respond ? respond(port) : null;
+  if (server) await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", () => resolve()));
+  t.after(async () => {
+    server?.close();
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await exited;
+    }
+    if (previousHome === undefined) delete process.env.SIMMESH_HOME;
+    else process.env.SIMMESH_HOME = previousHome;
+    await rm(dir, { recursive: true, force: true });
+  });
+  assert.ok(child.pid);
+  await writeDaemonState({ pid: child.pid, port, startedAt: new Date().toISOString(), tailscaleIp: null });
+  return { child, port, exited };
+}
+
+/** Accepts connections and never answers, like a wedged daemon. */
+function hungServer(): import("node:net").Server {
+  const sockets = new Set<import("node:net").Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  const close = server.close.bind(server);
+  server.close = (callback?: (error?: Error) => void) => {
+    for (const socket of sockets) socket.destroy();
+    return close(callback);
+  };
+  return server;
+}
+
+const idle = "setInterval(() => {}, 1000)";
+const cliSource = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+
+test("stopLocalDaemon sends SIGTERM to a hung daemon and keeps state until it is gone", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("no process command line check on Windows");
+    return;
+  }
+  // Same argv shape as a daemon started by ensureLocalDaemon.
+  const { child, port, exited } = await withStopFixture(t, ["-e", idle, cliSource, "daemon"], hungServer);
+  const result = await stopLocalDaemon();
+  assert.deepEqual(result, { stopped: true, port });
+  await exited;
+  assert.equal(child.signalCode, "SIGTERM");
+  assert.equal(await readDaemonState(), null);
+});
+
+test("stopLocalDaemon keeps daemon.json and does not signal a non-daemon PID behind a hung port", async (t) => {
+  const { child, port } = await withStopFixture(t, ["-e", idle], hungServer);
+  const result = await stopLocalDaemon();
+  assert.deepEqual(result, { stopped: false, port });
+  assert.equal(child.exitCode, null);
+  assert.equal(child.signalCode, null);
+  assert.equal((await readDaemonState())?.pid, child.pid);
+});
+
+test("stopLocalDaemon does not signal when /info reports a different pid", async (t) => {
+  const { child, port } = await withStopFixture(t, ["-e", idle, cliSource, "daemon"], () => {
+    const server = createServer((socket) => {
+      socket.once("data", async (chunk) => {
+        const isInfo = chunk.toString("utf8").startsWith("GET /api/v1/info");
+        const config = await loadConfig();
+        const body = isInfo
+          ? JSON.stringify({ nodeId: config.nodeId, nodeName: config.nodeName, pid: process.pid })
+          : JSON.stringify({ ok: false });
+        const status = isInfo ? "200 OK" : "500 Internal Server Error";
+        socket.end(
+          `HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+        );
+      });
+    });
+    return server;
+  });
+  const result = await stopLocalDaemon();
+  assert.deepEqual(result, { stopped: false, port });
+  assert.equal(child.exitCode, null);
+  assert.equal(child.signalCode, null);
+  assert.equal((await readDaemonState())?.pid, child.pid);
 });
 
 test("the daemon keeps retrying the Tailscale bind until it succeeds", async (t) => {

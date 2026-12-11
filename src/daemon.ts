@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { closeSync, createWriteStream, existsSync, openSync } from "node:fs";
+import { closeSync, createWriteStream, existsSync, openSync, readFileSync } from "node:fs";
 import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -16,7 +16,7 @@ import {
   verifyToken
 } from "./config.js";
 import { listLocalDevices, runAgentDeviceCommand } from "./device-driver.js";
-import { enforceRemoteExecPolicy, resolveRemotePlatform } from "./exec-policy.js";
+import { enforceRemoteExecPolicy, resolveRemotePlatform, scopeRemoteSession } from "./exec-policy.js";
 import type { HttpMcpHandler } from "./mcp-server.js";
 import { classifyIp, getLocalTailscaleIp, isSourceAllowed } from "./network.js";
 import { PairingManager } from "./pairing.js";
@@ -254,18 +254,97 @@ export async function clearDaemonState(): Promise<void> {
   await rm(getDaemonStatePath(), { force: true }).catch(() => undefined);
 }
 
-export async function probeDaemonInfo(port: number, timeoutMs = 800): Promise<NodeInfo | null> {
-  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+export type DaemonProbe =
+  | { kind: "ok"; info: NodeInfo }
+  | { kind: "refused" }
+  | { kind: "timeout" }
+  | { kind: "other" };
+
+function connectionRefused(error: unknown): boolean {
+  const cause = isRecord(error) ? error.cause : undefined;
+  return isRecord(cause) && cause.code === "ECONNREFUSED";
+}
+
+function timedOut(error: unknown): boolean {
+  return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+}
+
+/** Like probeDaemonInfo, but tells a refused port apart from a hung one. */
+export async function probeDaemon(port: number, timeoutMs = 800): Promise<DaemonProbe> {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return { kind: "other" };
   try {
     const response = await fetch(`http://127.0.0.1:${port}/api/v1/info`, {
       signal: AbortSignal.timeout(timeoutMs)
     });
-    if (!response.ok) return null;
+    if (!response.ok) return { kind: "other" };
     const value: unknown = await response.json();
-    if (!isRecord(value) || typeof value.nodeId !== "string" || typeof value.nodeName !== "string") return null;
-    return value as unknown as NodeInfo;
+    if (!isRecord(value) || typeof value.nodeId !== "string" || typeof value.nodeName !== "string") {
+      return { kind: "other" };
+    }
+    return { kind: "ok", info: value as unknown as NodeInfo };
+  } catch (error) {
+    if (connectionRefused(error)) return { kind: "refused" };
+    if (timedOut(error)) return { kind: "timeout" };
+    return { kind: "other" };
+  }
+}
+
+export async function probeDaemonInfo(port: number, timeoutMs = 800): Promise<NodeInfo | null> {
+  const probe = await probeDaemon(port, timeoutMs);
+  return probe.kind === "ok" ? probe.info : null;
+}
+
+async function readProcessArgv(pid: number): Promise<string[] | null> {
+  if (process.platform === "linux") {
+    try {
+      const raw = await readFile(`/proc/${pid}/cmdline`, "utf8");
+      const argv = raw.split("\0").filter((part) => part.length > 0);
+      return argv.length > 0 ? argv : null;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "win32") return null;
+  return new Promise((resolve) => {
+    execFile("ps", ["-p", String(pid), "-o", "command="], { timeout: 2000 }, (error, stdout) => {
+      const line = String(stdout ?? "").trim();
+      // ps joins argv with spaces, so paths containing spaces will not match.
+      resolve(error || !line ? null : line.split(/\s+/));
+    });
+  });
+}
+
+function isOurCliPath(candidate: string): boolean {
+  const base = path.basename(candidate);
+  if (base !== "cli.js" && base !== "cli.ts") return false;
+  try {
+    const pkgPath = path.join(path.dirname(path.dirname(path.resolve(candidate))), "package.json");
+    const pkg: unknown = JSON.parse(readFileSync(pkgPath, "utf8"));
+    return isRecord(pkg) && pkg.name === "pi-simmesh";
   } catch {
-    return null;
+    return false;
+  }
+}
+
+/**
+ * True when `pid` is a node process running this package's CLI as `daemon`.
+ * Used before signalling a PID from daemon.json when the daemon cannot be asked.
+ */
+export async function looksLikeSimmeshDaemon(pid: number): Promise<boolean> {
+  const argv = await readProcessArgv(pid);
+  if (!argv) return false;
+  const exe = path.basename(argv[0] ?? "").toLowerCase();
+  if (!/^node(js)?(\.exe)?$/.test(exe) && argv[0] !== process.execPath) return false;
+  const cliIndex = argv.findIndex((arg, index) => index > 0 && isOurCliPath(arg));
+  return cliIndex > 0 && argv.slice(cliIndex + 1).includes("daemon");
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
@@ -690,6 +769,7 @@ export class SimmeshDaemon {
         let uploadedArtifact: string | null = null;
         if (remote) {
           this.enforceRemoteExecPolicy(request);
+          scopeRemoteSession(request);
           if (request.platform === undefined) {
             const issue = resolveRemotePlatform(request, request.device ? await listCachedDevices() : []);
             if (issue) throw new HttpError(issue.status, issue.message);
@@ -760,7 +840,8 @@ export class SimmeshDaemon {
       port: this.port,
       tailscaleIp: this.tailscaleIp,
       requirePin: this.pairing.requiresPin(sourceClass, config.settings),
-      sourceClass
+      sourceClass,
+      ...(sourceClass === "loopback" ? { pid: process.pid } : {})
     };
   }
 
@@ -1046,6 +1127,7 @@ export async function stopLocalDaemon(options: { port?: number } = {}): Promise<
 
   let stopped = false;
   let secretRejected = false;
+  let refused = false;
   try {
     const response = await fetch(`http://127.0.0.1:${port}/api/v1/shutdown`, {
       method: "POST",
@@ -1054,30 +1136,47 @@ export async function stopLocalDaemon(options: { port?: number } = {}): Promise<
     });
     stopped = response.ok;
     secretRejected = response.status === 401 || response.status === 403;
-  } catch {
+  } catch (error) {
     stopped = false;
+    refused = connectionRefused(error);
   }
 
-  if (!stopped && state?.pid && state.pid !== process.pid) {
+  const pid = state?.pid;
+  let signalled = false;
+  if (!stopped && !secretRejected && pid && pid !== process.pid) {
     // daemon.json can outlive its daemon (crash, reboot) and the PID may now
-    // belong to an unrelated process. Only signal it when this node's daemon
-    // still answers on the recorded port and accepts the recorded secret.
-    const info = secretRejected ? null : await probeDaemonInfo(state.port);
-    if (info && configured && info.nodeId === configured.nodeId) {
+    // belong to an unrelated process. Signal it only when this node's daemon
+    // answers on the recorded port and reports that PID, or, if the daemon is
+    // hung, when the PID is still a node process running our daemon command.
+    const probe = refused && port === state.port ? ({ kind: "refused" } as const) : await probeDaemon(state.port);
+    let shouldSignal = false;
+    if (probe.kind === "ok") {
+      const sameNode = Boolean(configured && probe.info.nodeId === configured.nodeId);
+      // Daemons from before /info reported a pid fall back to the command line check.
+      shouldSignal =
+        sameNode && (probe.info.pid === undefined ? await looksLikeSimmeshDaemon(pid) : probe.info.pid === pid);
+    } else if (probe.kind === "timeout") {
+      shouldSignal = await looksLikeSimmeshDaemon(pid);
+    } else if (probe.kind === "refused") {
+      // Nothing listens on the recorded port, so the recorded daemon is gone.
+      await clearDaemonState();
+    }
+    if (shouldSignal) {
       try {
-        process.kill(state.pid, "SIGTERM");
+        process.kill(pid, "SIGTERM");
         stopped = true;
+        signalled = true;
       } catch {
         stopped = false;
       }
-    } else if (!info && !secretRejected) {
-      await clearDaemonState();
     }
   }
 
   if (stopped) {
     for (let attempt = 0; attempt < 40; attempt += 1) {
-      if (!(await probeDaemonInfo(port, 200))) break;
+      if (signalled && pid && !processAlive(pid)) break;
+      const probe = await probeDaemon(port, 200);
+      if (probe.kind === "refused" || (!signalled && probe.kind !== "ok")) break;
       await delay(100);
     }
     await clearDaemonState();

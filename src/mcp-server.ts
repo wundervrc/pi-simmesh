@@ -8,7 +8,7 @@ import type { CatalogEntry } from "./catalog.js";
 import { SimmeshClient } from "./client.js";
 import { getUploadsDir, listCachedDevices } from "./daemon.js";
 import { listLocalDevices } from "./device-driver.js";
-import { checkRemoteExecPolicy, PLATFORM_VALUES, resolveRemotePlatform } from "./exec-policy.js";
+import { checkRemoteExecPolicy, PLATFORM_VALUES, resolveRemotePlatform, scopeRemoteSession } from "./exec-policy.js";
 import type { DevicePlatform, ExecRequest, ExecResponse } from "./types.js";
 import { getPackageVersion } from "./version.js";
 
@@ -158,6 +158,7 @@ export async function createSimmeshMcpServer(
         if (forceLocal) {
           const issue = checkRemoteExecPolicy(request, getUploadsDir());
           if (issue) return errorResult(new Error(issue.message));
+          scopeRemoteSession(request);
           if (request.platform === undefined) {
             const missing = resolveRemotePlatform(request, request.device ? await listCachedDevices() : []);
             if (missing) return errorResult(new Error(missing.message));

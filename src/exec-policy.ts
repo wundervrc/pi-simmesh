@@ -117,6 +117,21 @@ function isInsideUploads(value: string, uploadsDir: string): boolean {
   }
 }
 
+export const REMOTE_SESSION_PREFIX = "remote-";
+
+/**
+ * agent-device session names are global on this host. Remote callers get
+ * their own namespace so they cannot drive or close a session the local user
+ * opened (including the unnamed default one). Idempotent, so a name echoed
+ * back by open can be passed again unchanged.
+ */
+export function scopeRemoteSession(request: ExecRequest): void {
+  const name = typeof request.session === "string" ? request.session.trim() : "";
+  if (!name) request.session = "remote";
+  else if (name !== "remote" && !name.startsWith(REMOTE_SESSION_PREFIX)) request.session = `${REMOTE_SESSION_PREFIX}${name}`;
+  else request.session = name;
+}
+
 /**
  * Validate a request that arrives from a remote caller (tailnet, LAN or
  * external) or from the daemon HTTP MCP endpoint. The same policy covers

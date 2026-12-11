@@ -8,7 +8,7 @@ export const SIMMESH_TOOL_CATALOG: CatalogEntry[] = [
   {
     command: "open",
     summary: "Open an app or deep link and start a device session.",
-    args: { app: "App name, bundle id or URL (first positional arg).", platform: "ios, android, tvos or macos." }
+    args: { app: "App name, bundle id or URL (first positional arg).", platform: "ios, tvos, android or android-tv." }
   },
   {
     command: "snapshot",

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -8,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { SimmeshClient } from "../src/client.js";
 import { addPeer, loadConfig, saveConfig } from "../src/config.js";
-import { readDaemonState, SimmeshDaemon } from "../src/daemon.js";
+import { readDaemonState, SimmeshDaemon, stopLocalDaemon, writeDaemonState } from "../src/daemon.js";
 import type { DeviceInfo, NodeInfo, SecuritySettings, SourceClass } from "../src/types.js";
 import { getPackageVersion } from "../src/version.js";
 
@@ -892,4 +893,46 @@ test("pi-simmesh status redacts the daemon local secret", async (t) => {
   const parsed = JSON.parse(stdout) as { daemon?: { port?: number; localSecret?: string } };
   assert.equal(parsed.daemon?.localSecret, undefined);
   assert.equal(parsed.daemon?.port, harness.port);
+});
+
+test("remote exec rejects host desktop platforms, file URLs and a missing platform", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: false, requirePinOther: false },
+    classify: () => "tailscale"
+  });
+  const paired = await request(harness.url("/api/v1/pair"), { body: { peerName: "desktop-probe" } });
+  const token = String(asRecord(paired.body).token);
+  const exec = (body: Record<string, unknown>) => request(harness.url("/api/v1/exec"), { body, token });
+
+  for (const platform of ["macos", "windows", "linux"]) {
+    const response = await exec({ command: "screenshot", platform });
+    assert.equal(response.status, 403, platform);
+    assert.match(String(asRecord(response.body).error), /not allowed for remote callers/);
+  }
+  const fileUrl = await exec({ command: "open", platform: "ios", args: ["file:///etc/passwd"] });
+  assert.equal(fileUrl.status, 403);
+  assert.match(String(asRecord(fileUrl.body).error), /file URLs/);
+
+  const missing = await exec({ command: "type", args: ["hello"] });
+  assert.equal(missing.status, 403);
+  assert.match(String(asRecord(missing.body).error), /platform is required/);
+
+  const initialized = await mcpRequest(harness.port, initializePayload);
+  assert.equal(initialized.status, 200);
+  const mcpCall = await mcpRequest(harness.port, {
+    jsonrpc: "2.0",
+    id: 30,
+    method: "tools/call",
+    params: { name: "simmesh_run", arguments: { command: "screenshot", platform: "macos" } }
+  });
+  assert.equal(asRecord(asRecord(mcpCall.body).result).isError, true);
+  assert.match(mcpToolText(mcpCall.body), /not allowed for remote callers/);
+  const mcpMissing = await mcpRequest(harness.port, {
+    jsonrpc: "2.0",
+    id: 31,
+    method: "tools/call",
+    params: { name: "simmesh_run", arguments: { command: "screenshot" } }
+  });
+  assert.equal(asRecord(asRecord(mcpMissing.body).result).isError, true);
+  assert.match(mcpToolText(mcpMissing.body), /platform is required/);
 });

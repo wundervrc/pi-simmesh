@@ -25,4 +25,5 @@ Reuse the `session` returned by `open` on every later call. Snapshot before pres
 - Installing: pass a local `appPath` (`.apk` `.ipa` or `.app.zip`) and simmesh uploads it to remote peers automatically. Never pass a remote `artifactPath`. It is restricted to the peer uploads directory.
 - Screenshots: `screenshot` works standalone without `open` and returns an inline image. It is downscaled on macOS, so pass `args: ["--raw"]` only for full Retina pixels.
 - Device ids: pass the UDID serial or AVD name from `devices` as `device` with `platform` set to `ios` `android` or `android-tv`.
+- Remote peers only accept `ios`, `tvos`, `android` and `android-tv`. Pass `platform` on every remote `run`, including calls that only carry a `session`.
 - Pairing: run `/simmesh-code` on the host and `/simmesh-pair` on the client. Run `/simmesh-doctor` for diagnostics.

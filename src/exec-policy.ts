@@ -1,6 +1,7 @@
 import path from "node:path";
 import { SIMMESH_TOOL_CATALOG } from "./catalog.js";
-import type { DevicePlatform, ExecRequest } from "./types.js";
+import { stripAvdPrefix } from "./device-driver.js";
+import type { DeviceInfo, DevicePlatform, ExecRequest } from "./types.js";
 
 export const PLATFORM_VALUES: readonly DevicePlatform[] = [
   "ios",
@@ -11,6 +12,12 @@ export const PLATFORM_VALUES: readonly DevicePlatform[] = [
   "windows",
   "linux"
 ];
+
+/**
+ * Platforms a remote caller may target. macos, windows and linux drive the
+ * host desktop itself, so they stay local-only.
+ */
+export const REMOTE_PLATFORM_VALUES: readonly DevicePlatform[] = ["ios", "tvos", "android", "android-tv"];
 
 /** Commands listed in the agent-device catalog plus the native boot/install helpers. */
 export const REMOTE_EXEC_COMMANDS: ReadonlySet<string> = new Set([
@@ -53,15 +60,36 @@ export function assertInsideUploads(value: string, uploadsDir: string): string {
   return resolved;
 }
 
+/** Trim and drop control characters so " /etc/x" or "\u0000file:" cannot dodge the checks. */
+function normalizeArg(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+}
+
+/** The URL scheme of a normalized arg ("exp", "https", "file"), or null. Drive letters are not schemes. */
+function urlScheme(value: string): string | null {
+  if (/^[A-Za-z]:([\\/]|$)/.test(value)) return null;
+  const match = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(value);
+  return match?.[1] ? match[1].toLowerCase() : null;
+}
+
+/** A URL with an authority ("exp://host", "https://x"), not a path that merely contains "://". */
+function isUrlArg(value: string): boolean {
+  const scheme = urlScheme(value);
+  return scheme !== null && scheme !== "file" && value.slice(scheme.length + 1).startsWith("//");
+}
+
 /** Absolute/relative paths and artifact filenames, but not URLs or plain text. */
-function isPathLikeArg(value: string): boolean {
-  if (value.includes("://")) return false;
+function isPathLikeArg(raw: string): boolean {
+  const value = normalizeArg(raw);
+  if (isUrlArg(value)) return false;
   if (
     value.startsWith("/") ||
     value.startsWith("~") ||
     value.startsWith("./") ||
     value.startsWith("../") ||
-    value.startsWith("\\\\") ||
+    value.startsWith(".\\") ||
+    value.startsWith("..\\") ||
+    value.startsWith("\\") ||
     /^[A-Za-z]:[\\/]/.test(value)
   ) {
     return true;
@@ -74,8 +102,9 @@ function isPathLikeArg(value: string): boolean {
  * A bare name that names an install artifact (evil.apk, Foo.app, App.ipa).
  * install would open it as a local file, so it must never pass remote policy.
  */
-function isBareArtifactName(value: string): boolean {
-  if (value.includes("://") || /[\\/]/.test(value)) return false;
+function isBareArtifactName(raw: string): boolean {
+  const value = normalizeArg(raw);
+  if (isUrlArg(value) || /[\\/]/.test(value)) return false;
   return /\.(apk|ipa|app|zip)$/i.test(value);
 }
 
@@ -115,6 +144,12 @@ export function checkRemoteExecPolicy(request: ExecRequest, uploadsDir: string):
     if (!PLATFORM_VALUES.includes(request.platform)) {
       return { status: 400, message: `platform must be one of ${PLATFORM_VALUES.join(", ")}` };
     }
+    if (!REMOTE_PLATFORM_VALUES.includes(request.platform)) {
+      return {
+        status: 403,
+        message: `platform ${request.platform} is not allowed for remote callers; use ${REMOTE_PLATFORM_VALUES.join(", ")}`
+      };
+    }
   }
 
   for (const field of ["device", "session"] as const) {
@@ -134,6 +169,10 @@ export function checkRemoteExecPolicy(request: ExecRequest, uploadsDir: string):
         continue;
       }
       if (!arg.trim()) continue;
+      // file: URLs (any spelling) would let open read host files.
+      if (urlScheme(normalizeArg(arg)) === "file") {
+        return { status: 403, message: `arg ${arg} is not allowed: file URLs are blocked for remote callers` };
+      }
       // Plain values (URLs, refs, text, swipe directions) are fine. Only a
       // filesystem-looking argument must point at an uploaded artifact.
       if (isPathLikeArg(arg) && !isInsideUploads(arg, uploadsDir)) {
@@ -162,4 +201,47 @@ export function checkRemoteExecPolicy(request: ExecRequest, uploadsDir: string):
   }
 
   return null;
+}
+
+function artifactPlatform(file: string): DevicePlatform | null {
+  const extension = artifactExtension(file);
+  if (extension === ".apk") return "android";
+  if (extension === ".ipa" || extension === ".app" || extension === ".app.zip") return "ios";
+  return null;
+}
+
+/**
+ * Remote callers must name a simulator or emulator platform. When the platform
+ * is missing, fill it in from a listed simulator/emulator device (or from the
+ * uploaded install artifact) so agent-device never falls back to the host
+ * desktop. Run after checkRemoteExecPolicy; it sets request.platform on success.
+ */
+export function resolveRemotePlatform(request: ExecRequest, devices: readonly DeviceInfo[]): ExecPolicyIssue | null {
+  if (request.platform !== undefined) return null;
+
+  const target = typeof request.device === "string" ? stripAvdPrefix(request.device) : "";
+  if (target) {
+    const match = devices.find(
+      (device) =>
+        device.isEmulator &&
+        REMOTE_PLATFORM_VALUES.includes(device.platform) &&
+        [device.id, stripAvdPrefix(device.id), device.name, device.avdName].includes(target)
+    );
+    if (match) {
+      request.platform = match.platform;
+      return null;
+    }
+  } else if (typeof request.command === "string" && request.command.trim().toLowerCase() === "install") {
+    const artifact = request.artifactPath ?? request.args?.find((arg) => !arg.startsWith("-"));
+    const platform = typeof artifact === "string" ? artifactPlatform(artifact) : null;
+    if (platform) {
+      request.platform = platform;
+      return null;
+    }
+  }
+
+  return {
+    status: 403,
+    message: `platform is required for remote callers (${REMOTE_PLATFORM_VALUES.join(", ")}) unless device names a listed simulator or emulator`
+  };
 }

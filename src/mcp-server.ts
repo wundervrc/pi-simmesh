@@ -6,9 +6,9 @@ import { z } from "zod";
 import { SIMMESH_TOOL_CATALOG } from "./catalog.js";
 import type { CatalogEntry } from "./catalog.js";
 import { SimmeshClient } from "./client.js";
-import { getUploadsDir } from "./daemon.js";
+import { getUploadsDir, listCachedDevices } from "./daemon.js";
 import { listLocalDevices } from "./device-driver.js";
-import { checkRemoteExecPolicy, PLATFORM_VALUES } from "./exec-policy.js";
+import { checkRemoteExecPolicy, PLATFORM_VALUES, resolveRemotePlatform } from "./exec-policy.js";
 import type { DevicePlatform, ExecRequest, ExecResponse } from "./types.js";
 import { getPackageVersion } from "./version.js";
 
@@ -158,6 +158,10 @@ export async function createSimmeshMcpServer(
         if (forceLocal) {
           const issue = checkRemoteExecPolicy(request, getUploadsDir());
           if (issue) return errorResult(new Error(issue.message));
+          if (request.platform === undefined) {
+            const missing = resolveRemotePlatform(request, request.device ? await listCachedDevices() : []);
+            if (missing) return errorResult(new Error(missing.message));
+          }
           // Ignore any peer hint from a remote caller: this host only runs locally.
           peer = "local";
         } else {

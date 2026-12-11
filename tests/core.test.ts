@@ -20,7 +20,13 @@ import {
   unsafeZipEntry
 } from "../src/device-driver.js";
 import { formatDoctorReport } from "../src/doctor.js";
-import { checkRemoteExecPolicy, enforceRemoteExecPolicy, SAFE_FLAGS } from "../src/exec-policy.js";
+import {
+  checkRemoteExecPolicy,
+  enforceRemoteExecPolicy,
+  REMOTE_PLATFORM_VALUES,
+  resolveRemotePlatform,
+  SAFE_FLAGS
+} from "../src/exec-policy.js";
 import { classifyIp } from "../src/network.js";
 import { PairingManager } from "../src/pairing.js";
 import {
@@ -33,6 +39,7 @@ import {
   windowsTaskXmlPath
 } from "../src/service.js";
 import { DEFAULT_SECURITY_SETTINGS } from "../src/types.js";
+import type { DeviceInfo, ExecRequest } from "../src/types.js";
 
 test("classifyIp recognizes loopback, Tailscale, LAN, and external sources", () => {
   assert.equal(classifyIp("127.0.0.1"), "loopback");
@@ -428,4 +435,83 @@ test("screenshot strips --raw before invoking agent-device", async (t) => {
   assert.equal(argv.includes("--raw"), false);
   assert.equal(argv.includes("-i"), true);
   assert.match(path.basename(argv[1] ?? ""), /^pi-simmesh-[0-9a-f-]+\.png$/);
+});
+
+test("remote exec policy rejects host desktop platforms", () => {
+  const uploads = path.join(tmpdir(), "pi-simmesh-policy-platform");
+  assert.deepEqual([...REMOTE_PLATFORM_VALUES].sort(), ["android", "android-tv", "ios", "tvos"]);
+  for (const platform of ["ios", "tvos", "android", "android-tv"] as const) {
+    assert.equal(checkRemoteExecPolicy({ command: "screenshot", platform }, uploads), null);
+  }
+  for (const platform of ["macos", "windows", "linux"] as const) {
+    for (const command of ["open", "press", "type", "fill", "screenshot", "logs"]) {
+      const issue = checkRemoteExecPolicy({ command, platform }, uploads);
+      assert.equal(issue?.status, 403, `${command} on ${platform}`);
+      assert.match(issue?.message ?? "", /not allowed for remote callers/);
+    }
+  }
+});
+
+test("remote exec policy blocks file URLs and other path rule bypasses", async (t) => {
+  const uploads = await mkdtemp(path.join(tmpdir(), "pi-simmesh-policy-url-"));
+  t.after(async () => {
+    await rm(uploads, { recursive: true, force: true });
+  });
+  const blocked = [
+    "file:///etc/passwd",
+    "FILE:///etc/passwd",
+    "file:/etc/passwd",
+    "file://localhost/etc/passwd",
+    " file:///etc/passwd",
+    "\u0000file:///etc/passwd",
+    "/etc/passwd#://x",
+    " /etc/passwd",
+    "..\\secret.txt",
+    ".\\secret.txt",
+    "\\Windows\\System32"
+  ];
+  for (const arg of blocked) {
+    const issue = checkRemoteExecPolicy({ command: "open", platform: "ios", args: [arg] }, uploads);
+    assert.equal(issue?.status, 403, JSON.stringify(arg));
+  }
+  for (const arg of ["https://example.com/a", "exp://127.0.0.1:8081", "myapp://deep/link", "com.example.app", "@e2"]) {
+    assert.equal(checkRemoteExecPolicy({ command: "open", platform: "ios", args: [arg] }, uploads), null, arg);
+  }
+});
+
+test("remote platform must resolve to a simulator or emulator", () => {
+  const devices: DeviceInfo[] = [
+    { id: "00008030-001A2B3C4D5E6F70", name: "iPhone 17", platform: "ios", state: "booted", isEmulator: true },
+    { id: "emulator-5554", name: "Pixel 10", platform: "android", state: "booted", isEmulator: true, avdName: "Pixel_10" },
+    { id: "avd:Android_TV", name: "Android_TV", platform: "android-tv", state: "available", isEmulator: true },
+    { id: "R58M123ABC", name: "Galaxy", platform: "android", state: "booted", isEmulator: false },
+    { id: "host-mac", name: "My Mac", platform: "macos", state: "booted", isEmulator: true }
+  ];
+  const resolved = (request: ExecRequest): ExecRequest | string => {
+    const issue = resolveRemotePlatform(request, devices);
+    return issue ? issue.message : request;
+  };
+
+  assert.equal((resolved({ command: "snapshot", device: "emulator-5554" }) as ExecRequest).platform, "android");
+  assert.equal((resolved({ command: "open", device: "Pixel_10" }) as ExecRequest).platform, "android");
+  assert.equal((resolved({ command: "boot", device: "avd:Android_TV" }) as ExecRequest).platform, "android-tv");
+  assert.equal((resolved({ command: "boot", device: "Android_TV" }) as ExecRequest).platform, "android-tv");
+  assert.equal(
+    (resolved({ command: "screenshot", device: "00008030-001A2B3C4D5E6F70" }) as ExecRequest).platform,
+    "ios"
+  );
+  assert.equal((resolved({ command: "install", artifactPath: "/up/a.apk" }) as ExecRequest).platform, "android");
+  assert.equal((resolved({ command: "install", args: ["/up/a.app.zip"] }) as ExecRequest).platform, "ios");
+  assert.equal((resolved({ command: "open", platform: "ios" }) as ExecRequest).platform, "ios");
+
+  for (const request of [
+    { command: "screenshot" },
+    { command: "snapshot", session: "default" },
+    { command: "open", device: "My Mac" },
+    { command: "open", device: "host-mac" },
+    { command: "open", device: "R58M123ABC" },
+    { command: "open", device: "unknown" }
+  ]) {
+    assert.match(String(resolved(request)), /platform is required for remote callers/, JSON.stringify(request));
+  }
 });

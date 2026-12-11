@@ -16,7 +16,7 @@ import {
   verifyToken
 } from "./config.js";
 import { listLocalDevices, runAgentDeviceCommand } from "./device-driver.js";
-import { enforceRemoteExecPolicy } from "./exec-policy.js";
+import { enforceRemoteExecPolicy, resolveRemotePlatform } from "./exec-policy.js";
 import type { HttpMcpHandler } from "./mcp-server.js";
 import { classifyIp, getLocalTailscaleIp, isSourceAllowed } from "./network.js";
 import { PairingManager } from "./pairing.js";
@@ -626,6 +626,10 @@ export class SimmeshDaemon {
         let uploadedArtifact: string | null = null;
         if (remote) {
           this.enforceRemoteExecPolicy(request);
+          if (request.platform === undefined) {
+            const issue = resolveRemotePlatform(request, request.device ? await listCachedDevices() : []);
+            if (issue) throw new HttpError(issue.status, issue.message);
+          }
           if (installing && typeof request.artifactPath === "string") {
             uploadedArtifact = path.resolve(request.artifactPath);
           }

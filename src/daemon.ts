@@ -45,6 +45,8 @@ const LOOPBACK_FORBIDDEN_HEADERS = new Set(["x-forwarded-for", "forwarded", "x-r
 
 const UPLOAD_SWEEP_INTERVAL_MS = 15 * 60_000;
 const DEVICE_CACHE_TTL_MS = 2000;
+const TAILSCALE_RETRY_INITIAL_MS = 5_000;
+const TAILSCALE_RETRY_MAX_MS = 60_000;
 
 export function getUploadsDir(): string {
   return path.join(getConfigDir(), "uploads");
@@ -141,6 +143,10 @@ export interface SimmeshDaemonOptions {
   sourceClassOverride?: SourceClass | ((req: http.IncomingMessage) => SourceClass);
   /** Test seam that receives the decoded filename and bytes of every streamed upload. */
   uploadSink?: (filename: string, content: Buffer) => void;
+  /** Test seam for Tailscale IP detection. Production asks the tailscale CLI. */
+  detectTailscaleIp?: () => Promise<string | null>;
+  /** First delay before re-trying the Tailscale bind; doubles up to 60 s. */
+  tailscaleRetryMs?: number;
   log?: (message: string) => void;
 }
 
@@ -276,6 +282,8 @@ export class SimmeshDaemon {
   private localSecret: string | null = null;
   private mcpHandler: HttpMcpHandler | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
+  private tailscaleBound = false;
+  private tailscaleTimer: NodeJS.Timeout | null = null;
 
   constructor(options: SimmeshDaemonOptions = {}) {
     this.options = options;
@@ -314,7 +322,8 @@ export class SimmeshDaemon {
     this.boundTailscaleOnly = this.config.settings.tailscaleOnly;
     await sweepUploads().catch(() => undefined);
     this.startUploadSweep();
-    this.tailscaleIp = await getLocalTailscaleIp();
+    this.tailscaleIp = await this.detectTailscaleIp();
+    let retryTailscale = false;
     try {
       if (this.config.settings.tailscaleOnly) {
         const loopback = await this.listen("127.0.0.1", requestedPort);
@@ -323,11 +332,14 @@ export class SimmeshDaemon {
         if (this.tailscaleIp && this.tailscaleIp !== "127.0.0.1") {
           try {
             this.servers.push(await this.listen(this.tailscaleIp, this.port));
+            this.tailscaleBound = true;
           } catch (error) {
             this.log(`Could not bind ${this.tailscaleIp}: ${(error as Error).message}`);
+            retryTailscale = true;
           }
         } else {
           this.log(`No Tailscale IP detected yet; listening on loopback only (port ${this.port}).`);
+          retryTailscale = true;
         }
       } else {
         const all = await this.listen("0.0.0.0", requestedPort);
@@ -353,6 +365,8 @@ export class SimmeshDaemon {
     } catch (error) {
       this.log(`Could not write daemon state: ${(error as Error).message}`);
     }
+    // tailscaled often starts after a login service; keep trying to bind it.
+    if (retryTailscale) this.scheduleTailscaleRetry(this.options.tailscaleRetryMs ?? TAILSCALE_RETRY_INITIAL_MS);
 
     const addresses = this.servers.map((server) => {
       const address = server.address() as AddressInfo;
@@ -366,6 +380,11 @@ export class SimmeshDaemon {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
     }
+    if (this.tailscaleTimer) {
+      clearTimeout(this.tailscaleTimer);
+      this.tailscaleTimer = null;
+    }
+    this.tailscaleBound = false;
     const servers = this.servers;
     this.servers = [];
     await Promise.all(
@@ -382,6 +401,48 @@ export class SimmeshDaemon {
       if (state?.pid === process.pid) await clearDaemonState();
       this.stateWritten = false;
     }
+  }
+
+  private detectTailscaleIp(): Promise<string | null> {
+    return (this.options.detectTailscaleIp ?? getLocalTailscaleIp)().catch(() => null);
+  }
+
+  /** Retry the Tailscale bind with exponential backoff capped at TAILSCALE_RETRY_MAX_MS. */
+  private scheduleTailscaleRetry(delayMs: number): void {
+    if (this.tailscaleTimer || this.servers.length === 0 || this.tailscaleBound) return;
+    const timer = setTimeout(() => {
+      this.tailscaleTimer = null;
+      void this.retryTailscaleBind(delayMs);
+    }, delayMs);
+    timer.unref();
+    this.tailscaleTimer = timer;
+  }
+
+  private async retryTailscaleBind(lastDelayMs: number): Promise<void> {
+    if (this.servers.length === 0 || this.tailscaleBound) return;
+    const ip = await this.detectTailscaleIp();
+    if (this.servers.length === 0) return;
+    if (ip && ip !== "127.0.0.1") {
+      try {
+        const server = await this.listen(ip, this.port);
+        if (this.servers.length === 0) {
+          server.close();
+          return;
+        }
+        this.servers.push(server);
+        this.tailscaleBound = true;
+        this.tailscaleIp = ip;
+        this.log(`Tailscale is up; now also listening on ${ip}:${this.port}.`);
+        if (this.stateWritten) {
+          const state = await readDaemonState().catch(() => null);
+          if (state?.pid === process.pid) await writeDaemonState({ ...state, tailscaleIp: ip }).catch(() => undefined);
+        }
+        return;
+      } catch (error) {
+        this.log(`Could not bind ${ip}: ${(error as Error).message}`);
+      }
+    }
+    this.scheduleTailscaleRetry(Math.min(lastDelayMs * 2, TAILSCALE_RETRY_MAX_MS));
   }
 
   /** Periodic upload cleanup; unref() keeps it from holding the process open. */

@@ -977,3 +977,52 @@ test("stopLocalDaemon never signals a stale PID from daemon.json", async (t) => 
   assert.doesNotThrow(() => process.kill(bystander.pid as number, 0));
   assert.equal(await readDaemonState(), null);
 });
+
+test("the daemon keeps retrying the Tailscale bind until it succeeds", async (t) => {
+  // 127.0.0.2 stands in for the Tailscale address; only Linux routes all of 127/8.
+  if (process.platform !== "linux") {
+    t.skip("needs a second bindable loopback address");
+    return;
+  }
+  const dir = await mkdtemp(path.join(tmpdir(), "pi-simmesh-retry-"));
+  const previousHome = process.env.SIMMESH_HOME;
+  process.env.SIMMESH_HOME = dir;
+  await saveConfig(await loadConfig());
+
+  let calls = 0;
+  const daemon = new SimmeshDaemon({
+    port: 0,
+    settings: { tailscaleOnly: true },
+    tailscaleRetryMs: 20,
+    detectTailscaleIp: async () => {
+      calls += 1;
+      return calls < 3 ? null : "127.0.0.2";
+    }
+  });
+  t.after(async () => {
+    await daemon.stop().catch(() => undefined);
+    if (previousHome === undefined) delete process.env.SIMMESH_HOME;
+    else process.env.SIMMESH_HOME = previousHome;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const started = await daemon.start();
+  assert.equal(started.tailscaleIp, null);
+  assert.deepEqual(started.addresses, [`127.0.0.1:${started.port}`]);
+
+  const deadline = Date.now() + 5000;
+  while (daemon.localTailscaleIp === null && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(daemon.localTailscaleIp, "127.0.0.2");
+  assert.equal(calls, 3);
+  const info = await fetch(`http://127.0.0.2:${started.port}/api/v1/info`);
+  assert.equal(info.status, 200);
+  // daemon.json is refreshed right after the bind.
+  let recorded = (await readDaemonState())?.tailscaleIp;
+  while (recorded !== "127.0.0.2" && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    recorded = (await readDaemonState())?.tailscaleIp;
+  }
+  assert.equal(recorded, "127.0.0.2");
+});

@@ -194,7 +194,7 @@ Set `SIMMESH_HOME` to use a different config directory.
 - macOS supports iOS and tvOS simulators through `xcrun simctl` and Android emulators through `adb`.
 - Linux supports Android emulators and devices. iOS simulators need macOS.
 - Windows supports Android emulators and devices. Use Tailscale for Windows if you pair from a Windows host.
-- Screenshots are PNG on every platform. On macOS, PNGs above 400 KB are resized to 1280px with `sips` when available; pass `--raw` in `args` to keep the original. Uploads are capped at 250 MB.
+- Screenshots are PNG on every platform. On macOS, PNGs above 400 KB are resized to 1280px with `sips` when available; pass `--raw` in `args` to keep the original. Uploads are capped at 250 MB. JSON request bodies are capped (2 MB for exec and `/mcp`, 16 MB for a base64 upload) and larger ones get HTTP 413.
 - The background service uses systemd on Linux, launchd on macOS and a per-user Scheduled Task on Windows.
 
 ## Development

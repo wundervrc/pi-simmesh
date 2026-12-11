@@ -33,10 +33,11 @@ import type {
 import { getPackageVersion } from "./version.js";
 
 const MAX_UPLOAD_BYTES = 250 * 1024 * 1024;
-const UPLOAD_BODY_LIMIT = Math.ceil((MAX_UPLOAD_BYTES * 4) / 3) + 1024 * 1024;
-const EXEC_BODY_LIMIT = 48 * 1024 * 1024;
+/** Legacy JSON (base64) uploads are buffered in memory; larger files must stream as octet-stream. */
+const JSON_UPLOAD_BODY_LIMIT = 16 * 1024 * 1024;
+const EXEC_BODY_LIMIT = 2 * 1024 * 1024;
 const SMALL_BODY_LIMIT = 1024 * 1024;
-const MCP_BODY_LIMIT = 64 * 1024 * 1024;
+const MCP_BODY_LIMIT = 2 * 1024 * 1024;
 const DEFAULT_PAIR_PORT_TIMEOUT_MS = 1500;
 const UPLOAD_MAX_AGE_MS = 60 * 60_000;
 const UPLOAD_DIR_MODE = 0o700;
@@ -552,6 +553,8 @@ export class SimmeshDaemon {
   }
 
   private async readJson(req: http.IncomingMessage, limit: number): Promise<unknown> {
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > limit) throw new HttpError(413, "Request body is too large");
     const chunks: Buffer[] = [];
     let total = 0;
     for await (const chunk of req) {
@@ -933,7 +936,7 @@ export class SimmeshDaemon {
       return;
     }
     this.requireJsonContentType(req);
-    const body = asRecord(await this.readJson(req, UPLOAD_BODY_LIMIT));
+    const body = asRecord(await this.readJson(req, JSON_UPLOAD_BODY_LIMIT));
     if (typeof body.dataBase64 !== "string") {
       throw new HttpError(400, "dataBase64 is required");
     }

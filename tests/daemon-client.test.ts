@@ -937,6 +937,36 @@ test("remote exec rejects host desktop platforms, file URLs and a missing platfo
   assert.match(mcpToolText(mcpMissing.body), /platform is required/);
 });
 
+test("oversized JSON bodies get 413 before they are buffered", async (t) => {
+  const harness = await createHarness(t, {
+    settings: { tailscaleOnly: true, requirePinTailscale: false, requirePinOther: false },
+    classify: () => "tailscale"
+  });
+  const paired = await request(harness.url("/api/v1/pair"), { body: { peerName: "big-body" } });
+  const token = String(asRecord(paired.body).token);
+
+  const exec = await request(harness.url("/api/v1/exec"), {
+    body: { command: "type", platform: "ios", args: ["x".repeat(3 * 1024 * 1024)] },
+    token
+  });
+  assert.equal(exec.status, 413);
+
+  const upload = await request(harness.url("/api/v1/upload"), {
+    body: { filename: "big.apk", dataBase64: "A".repeat(17 * 1024 * 1024) },
+    token
+  });
+  assert.equal(upload.status, 413);
+
+  const mcp = await mcpRequest(harness.port, { ...initializePayload, padding: "x".repeat(3 * 1024 * 1024) });
+  assert.equal(mcp.status, 413);
+
+  const small = await request(harness.url("/api/v1/upload"), {
+    body: { filename: "small.apk", dataBase64: Buffer.from("apk").toString("base64") },
+    token
+  });
+  assert.equal(small.status, 200);
+});
+
 async function unusedPort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = createServer();

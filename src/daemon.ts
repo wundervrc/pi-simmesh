@@ -981,6 +981,7 @@ export async function stopLocalDaemon(options: { port?: number } = {}): Promise<
   if (!Number.isInteger(port) || port <= 0 || port > 65535) return { stopped: false, port };
 
   let stopped = false;
+  let secretRejected = false;
   try {
     const response = await fetch(`http://127.0.0.1:${port}/api/v1/shutdown`, {
       method: "POST",
@@ -988,16 +989,25 @@ export async function stopLocalDaemon(options: { port?: number } = {}): Promise<
       signal: AbortSignal.timeout(DEFAULT_PAIR_PORT_TIMEOUT_MS)
     });
     stopped = response.ok;
+    secretRejected = response.status === 401 || response.status === 403;
   } catch {
     stopped = false;
   }
 
   if (!stopped && state?.pid && state.pid !== process.pid) {
-    try {
-      process.kill(state.pid, "SIGTERM");
-      stopped = true;
-    } catch {
-      stopped = false;
+    // daemon.json can outlive its daemon (crash, reboot) and the PID may now
+    // belong to an unrelated process. Only signal it when this node's daemon
+    // still answers on the recorded port and accepts the recorded secret.
+    const info = secretRejected ? null : await probeDaemonInfo(state.port);
+    if (info && configured && info.nodeId === configured.nodeId) {
+      try {
+        process.kill(state.pid, "SIGTERM");
+        stopped = true;
+      } catch {
+        stopped = false;
+      }
+    } else if (!info && !secretRejected) {
+      await clearDaemonState();
     }
   }
 

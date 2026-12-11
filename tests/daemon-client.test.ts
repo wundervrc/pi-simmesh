@@ -936,3 +936,44 @@ test("remote exec rejects host desktop platforms, file URLs and a missing platfo
   assert.equal(asRecord(asRecord(mcpMissing.body).result).isError, true);
   assert.match(mcpToolText(mcpMissing.body), /platform is required/);
 });
+
+async function unusedPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as { port: number };
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+test("stopLocalDaemon never signals a stale PID from daemon.json", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pi-simmesh-stop-"));
+  const previousHome = process.env.SIMMESH_HOME;
+  process.env.SIMMESH_HOME = dir;
+  await saveConfig(await loadConfig());
+
+  // Stands in for an unrelated process that reused the daemon's old PID.
+  const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const exited = new Promise<void>((resolve) => bystander.once("exit", () => resolve()));
+  t.after(async () => {
+    if (bystander.exitCode === null && bystander.signalCode === null) {
+      bystander.kill();
+      await exited;
+    }
+    if (previousHome === undefined) delete process.env.SIMMESH_HOME;
+    else process.env.SIMMESH_HOME = previousHome;
+    await rm(dir, { recursive: true, force: true });
+  });
+  assert.ok(bystander.pid);
+
+  const port = await unusedPort();
+  await writeDaemonState({ pid: bystander.pid, port, startedAt: new Date().toISOString(), tailscaleIp: null });
+  const result = await stopLocalDaemon();
+  assert.deepEqual(result, { stopped: false, port });
+  assert.equal(bystander.exitCode, null);
+  assert.equal(bystander.signalCode, null);
+  assert.doesNotThrow(() => process.kill(bystander.pid as number, 0));
+  assert.equal(await readDaemonState(), null);
+});

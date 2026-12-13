@@ -160,6 +160,8 @@ function postRawJson(
     let finished = false;
     let sent = 0;
     let pumping = false;
+    /** Set once the upload must stop; a stalled drain never resumes writing. */
+    let stopped = false;
 
     const settle = (settleWith: () => void): void => {
       if (finished) return;
@@ -179,9 +181,11 @@ function postRawJson(
     }
 
     const req = httpRequest(target, { method: "POST", headers }, (res) => {
+      // The server has answered. Stop uploading by flag only: destroying the
+      // request here cancels in-flight writes (write ECANCELED on Windows,
+      // write EPIPE on macOS), and reading the 413 out cleanly is what matters.
       responded = true;
-      // The server has answered; never keep uploading into a closing socket.
-      req.destroy();
+      stopped = true;
       const chunks: Buffer[] = [];
       res.on("data", (chunk: Buffer) => chunks.push(chunk));
       res.on("end", () => {
@@ -203,25 +207,34 @@ function postRawJson(
     });
 
     req.on("error", (error) => {
-      // The server refused the rest of the upload after answering; the response counts.
-      if (responded && isIgnorableWriteError(error)) return;
+      if (isIgnorableWriteError(error)) {
+        // The server refused the rest of the upload after answering; the response counts.
+        if (responded) return;
+        // Windows/macOS can emit write EPIPE/ECONNRESET/ECANCELED just before
+        // Node delivers the 413 response event. Stop pumping and give that
+        // already-buffered response a chance to resolve the promise.
+        stopped = true;
+        setTimeout(() => settle(() => reject(error)), 1500).unref();
+        return;
+      }
       settle(() => reject(error));
     });
 
     const writeNext = (): void => {
-      if (pumping || finished || responded) return;
+      if (pumping || stopped || finished || responded) return;
       pumping = true;
-      while (sent < payload.length) {
+      while (sent < payload.length && !stopped) {
         const chunk = payload.subarray(sent, Math.min(sent + WRITE_CHUNK_BYTES, payload.length));
         sent += chunk.length;
         if (!req.write(chunk)) {
           pumping = false;
+          if (stopped) return;
           req.once("drain", writeNext);
           return;
         }
       }
       pumping = false;
-      req.end();
+      if (!stopped) req.end();
     };
 
     if (options.declaredLength !== undefined) {
@@ -249,7 +262,9 @@ function postRawJson(
 
 function isIgnorableWriteError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  return code === "ECONNRESET" || code === "EPIPE" || code === "ERR_STREAM_DESTROYED";
+  return (
+    code === "ECONNRESET" || code === "EPIPE" || code === "ECANCELED" || code === "ERR_STREAM_DESTROYED"
+  );
 }
 
 async function generateCode(harness: Harness): Promise<string> {

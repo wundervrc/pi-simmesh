@@ -551,8 +551,9 @@ test("ps command lines match the daemon even with spaces in node and package pat
     const relative = candidate.slice(packageRoot.length);
     return candidate.startsWith(packageRoot + "/") && (relative === "/dist/cli.js" || relative === "/src/cli.ts");
   };
+  // These are Unix ps lines, so pin the platform: this suite also runs on Windows CI.
   const matches = (commandLine: string, execPath = nodeWithSpaces) =>
-    matchesSimmeshDaemonCommandLine(commandLine, { isCliPath: isOurPackageCli, execPath });
+    matchesSimmeshDaemonCommandLine(commandLine, { isCliPath: isOurPackageCli, execPath, platform: "darwin" });
 
   // Unix ps output joins argv with spaces; both paths contain spaces.
   const standard = `${nodeWithSpaces} ${packageRoot}/dist/cli.js daemon`;
@@ -569,7 +570,8 @@ test("ps command lines match the daemon even with spaces in node and package pat
   assert.equal(
     matchesSimmeshDaemonCommandLine("/usr/local/bin/node /tmp/pi-simmesh/dist/cli.js daemon", {
       isCliPath: isTmpPackageCli,
-      execPath: "/usr/local/bin/node"
+      execPath: "/usr/local/bin/node",
+      platform: "darwin"
     }),
     true
   );
@@ -584,7 +586,8 @@ test("ps command lines match the daemon even with spaces in node and package pat
   assert.equal(
     matchesSimmeshDaemonCommandLine(`${nodeWithSpaces} /Users/dev/Other Project/dist/cli.js daemon`, {
       isCliPath: isOurPackageCli,
-      execPath: nodeWithSpaces
+      execPath: nodeWithSpaces,
+      platform: "darwin"
     }),
     false
   );
@@ -602,7 +605,8 @@ test("ps command lines match the daemon even with spaces in node and package pat
   assert.equal(
     matchesSimmeshDaemonCommandLine([nodeWithSpaces, `${packageRoot}/dist/cli.js`, "daemon", "--port", "4370"].join("\0"), {
       isCliPath: isOurPackageCli,
-      execPath: nodeWithSpaces
+      execPath: nodeWithSpaces,
+      platform: "darwin"
     }),
     true
   );

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -104,6 +105,62 @@ async function request(
     }
   }
   return { status: response.status, body, text };
+}
+
+/**
+ * POST a raw JSON body with node:http and resolve with the response as soon as
+ * the server sends it. fetch (undici) can surface ECONNRESET as "fetch failed"
+ * when the server answers 413 + Connection: close before the whole body was
+ * streamed, so write-side errors after the response are ignored here.
+ */
+function postRawJson(
+  url: string,
+  body: string,
+  headers: Record<string, string> = {}
+): Promise<{ status: number; body: unknown }> {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    let responded = false;
+    const req = httpRequest(
+      target,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), ...headers }
+      },
+      (res) => {
+        responded = true;
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let parsed: unknown = undefined;
+          if (text.trim()) {
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              parsed = text;
+            }
+          }
+          resolve({ status: res.statusCode ?? 0, body: parsed });
+        });
+        res.on("error", (error) => {
+          if (responded && isIgnorableWriteError(error)) return;
+          reject(error);
+        });
+      }
+    );
+    req.on("error", (error) => {
+      // The server refused the rest of the upload after answering; the response counts.
+      if (responded && isIgnorableWriteError(error)) return;
+      reject(error);
+    });
+    req.end(body);
+  });
+}
+
+function isIgnorableWriteError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ECONNRESET" || code === "EPIPE" || code === "ERR_STREAM_DESTROYED";
 }
 
 async function generateCode(harness: Harness): Promise<string> {
@@ -946,19 +1003,25 @@ test("oversized JSON bodies get 413 before they are buffered", async (t) => {
   const paired = await request(harness.url("/api/v1/pair"), { body: { peerName: "big-body" } });
   const token = String(asRecord(paired.body).token);
 
-  const exec = await request(harness.url("/api/v1/exec"), {
-    body: { command: "type", platform: "ios", args: ["x".repeat(3 * 1024 * 1024)] },
-    token
-  });
+  const exec = await postRawJson(
+    harness.url("/api/v1/exec"),
+    JSON.stringify({ command: "type", platform: "ios", args: ["x".repeat(3 * 1024 * 1024)] }),
+    { Authorization: `Bearer ${token}` }
+  );
   assert.equal(exec.status, 413);
 
-  const upload = await request(harness.url("/api/v1/upload"), {
-    body: { filename: "big.apk", dataBase64: "A".repeat(17 * 1024 * 1024) },
-    token
-  });
+  const upload = await postRawJson(
+    harness.url("/api/v1/upload"),
+    JSON.stringify({ filename: "big.apk", dataBase64: "A".repeat(17 * 1024 * 1024) }),
+    { Authorization: `Bearer ${token}` }
+  );
   assert.equal(upload.status, 413);
 
-  const mcp = await mcpRequest(harness.port, { ...initializePayload, padding: "x".repeat(3 * 1024 * 1024) });
+  const mcp = await postRawJson(
+    `http://127.0.0.1:${harness.port}/mcp`,
+    JSON.stringify({ ...initializePayload, padding: "x".repeat(3 * 1024 * 1024) }),
+    { Accept: "application/json, text/event-stream" }
+  );
   assert.equal(mcp.status, 413);
 
   const small = await request(harness.url("/api/v1/upload"), {

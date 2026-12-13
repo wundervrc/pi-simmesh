@@ -266,7 +266,11 @@ function postRawJson(
 function isIgnorableWriteError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return (
-    code === "ECONNRESET" || code === "EPIPE" || code === "ECANCELED" || code === "ERR_STREAM_DESTROYED"
+    code === "ECONNRESET" ||
+    code === "ECONNABORTED" ||
+    code === "EPIPE" ||
+    code === "ECANCELED" ||
+    code === "ERR_STREAM_DESTROYED"
   );
 }
 

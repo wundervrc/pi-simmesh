@@ -220,21 +220,24 @@ function postRawJson(
       settle(() => reject(error));
     });
 
+    // Write one chunk per event-loop turn. A tight synchronous loop can push
+    // megabytes into a closed socket before the response event is delivered,
+    // which surfaces as write EPIPE (macOS) / write ECANCELED (Windows); yielding
+    // lets the 413 response land and halt the upload before that happens.
     const writeNext = (): void => {
       if (pumping || stopped || finished || responded) return;
-      pumping = true;
-      while (sent < payload.length && !stopped) {
-        const chunk = payload.subarray(sent, Math.min(sent + WRITE_CHUNK_BYTES, payload.length));
-        sent += chunk.length;
-        if (!req.write(chunk)) {
-          pumping = false;
-          if (stopped) return;
-          req.once("drain", writeNext);
-          return;
-        }
+      if (sent >= payload.length) {
+        req.end();
+        return;
       }
+      pumping = true;
+      const chunk = payload.subarray(sent, Math.min(sent + WRITE_CHUNK_BYTES, payload.length));
+      sent += chunk.length;
+      const flushed = req.write(chunk);
       pumping = false;
-      if (!stopped) req.end();
+      if (stopped || finished || responded) return;
+      if (flushed) setImmediate(writeNext);
+      else req.once("drain", writeNext);
     };
 
     if (options.declaredLength !== undefined) {
@@ -1108,6 +1111,7 @@ test("oversized JSON bodies get 413 before they are buffered", async (t) => {
   const token = String(asRecord(paired.body).token);
 
   const strategy = { headers: { Authorization: `Bearer ${token}` } };
+  // Declared-length cases: comfortably over the 2 MB (exec, /mcp) and 16 MB (upload) limits.
   const bodies = [
     [
       harness.url("/api/v1/exec"),
@@ -1119,6 +1123,23 @@ test("oversized JSON bodies get 413 before they are buffered", async (t) => {
     ]
   ] as const;
   const oversizedMcp = JSON.stringify({ ...initializePayload, padding: "x".repeat(3 * 1024 * 1024) });
+
+  // Chunked cases: just one 64 KB chunk past each limit, so streaming stops almost
+  // immediately once the server rejects the body.
+  const chunkedBodies = [
+    [
+      harness.url("/api/v1/exec"),
+      JSON.stringify({ command: "type", platform: "ios", args: ["x".repeat(2 * 1024 * 1024 + 64 * 1024)] })
+    ],
+    [
+      harness.url("/api/v1/upload"),
+      JSON.stringify({ filename: "big.apk", dataBase64: "A".repeat(16 * 1024 * 1024 + 64 * 1024) })
+    ]
+  ] as const;
+  const oversizedMcpChunked = JSON.stringify({
+    ...initializePayload,
+    padding: "x".repeat(2 * 1024 * 1024 + 64 * 1024)
+  });
 
   // (a) A declared Content-Length over the limit is rejected before any body is read.
   for (const [url, body] of bodies) {
@@ -1132,11 +1153,11 @@ test("oversized JSON bodies get 413 before they are buffered", async (t) => {
   assert.equal(declaredMcp.status, 413);
 
   // (b) A chunked body without a declared length is rejected once it exceeds the limit, before buffering.
-  for (const [url, body] of bodies) {
+  for (const [url, body] of chunkedBodies) {
     const chunked = await postRawJson(url, body, strategy);
     assert.equal(chunked.status, 413, `${url} (chunked)`);
   }
-  const chunkedMcp = await postRawJson(`http://127.0.0.1:${harness.port}/mcp`, oversizedMcp, {
+  const chunkedMcp = await postRawJson(`http://127.0.0.1:${harness.port}/mcp`, oversizedMcpChunked, {
     headers: { Accept: "application/json, text/event-stream" }
   });
   assert.equal(chunkedMcp.status, 413);

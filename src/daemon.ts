@@ -63,7 +63,7 @@ class HttpError extends Error {
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+function isRecord(value: unknown): value is Record<string, unknown> { // probe
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -239,13 +239,22 @@ async function sweepUploads(maxAgeMs = UPLOAD_MAX_AGE_MS): Promise<void> {
 
 let deviceCache: { expiresAt: number; devices: DeviceInfo[] } | null = null;
 
+/** Test seam: discovery in a sandbox reports the host's own simulators and emulators. */
+let deviceDiscoveryOverride: (() => Promise<DeviceInfo[]>) | null = null;
+
+/** Use a fixed device list instead of running simctl, adb and emulator. Pass null to restore. */
+export function setDeviceDiscovery(discovery: (() => Promise<DeviceInfo[]>) | null): void {
+  deviceDiscoveryOverride = discovery;
+  deviceCache = null;
+}
+
 /**
  * Discovery shells out to simctl, adb and emulator. A short cache keeps the
  * peer list responsive when devices are listed several times in a row.
  */
 export async function listCachedDevices(options: { fresh?: boolean } = {}): Promise<DeviceInfo[]> {
   if (!options.fresh && deviceCache && deviceCache.expiresAt > Date.now()) return deviceCache.devices;
-  const devices = await listLocalDevices();
+  const devices = await (deviceDiscoveryOverride ?? listLocalDevices)();
   deviceCache = { expiresAt: Date.now() + DEVICE_CACHE_TTL_MS, devices };
   return devices;
 }
@@ -293,26 +302,49 @@ export async function probeDaemonInfo(port: number, timeoutMs = 800): Promise<No
   const probe = await probeDaemon(port, timeoutMs);
   return probe.kind === "ok" ? probe.info : null;
 }
-
-async function readProcessArgv(pid: number): Promise<string[] | null> {
-  if (process.platform === "linux") {
-    try {
-      const raw = await readFile(`/proc/${pid}/cmdline`, "utf8");
-      const argv = raw.split("\0").filter((part) => part.length > 0);
-      return argv.length > 0 ? argv : null;
-    } catch {
-      return null;
+/**
+ * Split a Windows command line into argv the way CommandLineToArgvW handles
+ * the ordinary shapes: double quotes group a path with spaces, backslashes stay
+ * literal (no POSIX escaping), and single quotes are accepted as a convenience.
+ */
+export function parseWindowsCommandLine(commandLine: string): string[] {
+  const tokens: string[] = [];
+  const text = typeof commandLine === "string" ? commandLine : "";
+  let index = 0;
+  while (index < text.length) {
+    if (/\s/.test(text[index] as string)) {
+      index += 1;
+      continue;
     }
+    let token = "";
+    let quoted = false;
+    while (index < text.length) {
+      const char = text[index] as string;
+      index += 1;
+      if (char === '"') {
+        quoted = !quoted;
+        continue;
+      }
+      if (!quoted && /\s/.test(char)) break;
+      token += char;
+    }
+    tokens.push(token);
   }
-  if (process.platform === "win32") return null;
-  return new Promise((resolve) => {
-    execFile("ps", ["-p", String(pid), "-o", "command="], { timeout: 2000 }, (error, stdout) => {
-      const line = String(stdout ?? "").trim();
-      // ps joins argv with spaces, so paths containing spaces will not match.
-      resolve(error || !line ? null : line.split(/\s+/));
-    });
-  });
+  return tokens;
 }
+
+/** Last segment of a POSIX or Windows path ("C:\\a\\node.exe" -> "node.exe"). */
+function executableBasename(value: string): string {
+  return value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1).toLowerCase();
+}
+
+function isNodeExecutableToken(token: string): boolean {
+  return /^node(js)?(\.exe)?$/.test(executableBasename(token));
+}
+
+
+const NON_SPACE_RUN = /^\S+/;
+const SPACE_RUN = /^\s+/;
 
 function isOurCliPath(candidate: string): boolean {
   const base = path.basename(candidate);
@@ -327,16 +359,137 @@ function isOurCliPath(candidate: string): boolean {
 }
 
 /**
+ * True when the argv runs this package's CLI with a `daemon` argument: argv[0]
+ * is node (the running `execPath` or a path/token ending in node/nodejs), a
+ * later argv token is a CLI path by `isCliPath`, and `daemon` follows it.
+ */
+export function argvLooksLikeSimmeshDaemon(
+  argv: readonly string[],
+  options: { isCliPath?: (p: string) => boolean; execPath?: string } = {}
+): boolean {
+  const optionMap = isRecord(options) ? options : {};
+  const isCliPath = typeof optionMap.isCliPath === "function" ? (optionMap.isCliPath as (p: string) => boolean) : isOurCliPath;
+  const execPath = typeof optionMap.execPath === "string" ? optionMap.execPath : process.execPath;
+  const executable = argv[0] ?? "";
+  if (executable !== execPath && !isNodeExecutableToken(executable)) return false;
+  const cliIndex = argv.findIndex((arg, index) => index > 0 && isCliPath(arg));
+  return cliIndex > 0 && argv.slice(cliIndex + 1).includes("daemon");
+}
+
+/**
+ * Match argv on a Unix `ps -o command=` line, which joins argv with spaces and
+ * has already lost those boundaries. Both argv[0] and the CLI path may contain
+ * spaces, so try every split of argv[0]: a node executable followed by
+ * whitespace, then, after at least one more argv token, a `cli.js`/`cli.ts`
+ * path accepted by `isCliPath`, followed by whitespace and `daemon`.
+ */
+function psCommandLineMatches(commandLine: string, isCliPath: (p: string) => boolean, execPath: string): boolean {
+  const line = commandLine.trim();
+  // argv[0] may itself contain spaces, so every whitespace-joined prefix is a
+  // candidate; only a real node executable can match with the rest of the argv.
+  for (let executableEnd = 1; executableEnd < line.length; executableEnd += 1) {
+    if (line[executableEnd] !== " ") continue;
+    const executable = line.slice(0, executableEnd);
+    if (executable !== execPath && !isNodeExecutableToken(executable)) continue;
+    const argvStart = executableEnd + (line.slice(executableEnd).match(SPACE_RUN)?.[0].length ?? 0);
+    const afterExecutable = line.slice(argvStart);
+    const cliFile = /cli\.(?:js|ts)(?=\s)/g;
+    for (let match = cliFile.exec(afterExecutable); match; match = cliFile.exec(afterExecutable)) {
+      const relativeCliEnd = match.index + match[0].length;
+      // `daemon` is the argv token right after the CLI path.
+      const rest = afterExecutable.slice(relativeCliEnd);
+      const spaces = rest.match(SPACE_RUN)?.[0].length ?? 0;
+      if (rest.slice(spaces).match(NON_SPACE_RUN)?.[0] !== "daemon") continue;
+      for (let start = 0; start <= match.index; start += 1) {
+        if (afterExecutable[start] !== "/") continue;
+        if (!(start === 0 || afterExecutable[start - 1] === " ")) continue;
+        if (isCliPath(afterExecutable.slice(start, relativeCliEnd))) return true;
+      }
+    }
+  }
+  return false;
+}
+/**
+ * Pure decision for the command line of a process, so it can be unit-tested on
+ * every OS. Pass the exact argv (Linux `/proc/<pid>/cmdline`, Windows CIM
+ * `CommandLine`), or a Unix `ps` line where argv was joined with spaces.
+ *
+ * - Windows: the line is parsed with `parseWindowsCommandLine` around quotes,
+ *   then checked as exact argv.
+ * - Unix: an NUL-delimited line is exact argv; anything else is treated as
+ *   `ps` output and matched with `psCommandLineMatches`.
+ */
+export function matchesSimmeshDaemonCommandLine(
+  commandLine: string,
+  options: { isCliPath?: (p: string) => boolean; execPath?: string; platform?: NodeJS.Platform } = {}
+): boolean {
+  if (typeof commandLine !== "string" || !commandLine.trim()) return false;
+  const optionMap = isRecord(options) ? options : {};
+  const isCliPath = typeof optionMap.isCliPath === "function" ? (optionMap.isCliPath as (p: string) => boolean) : isOurCliPath;
+  const execPath = typeof optionMap.execPath === "string" ? optionMap.execPath : process.execPath;
+  const platform = typeof optionMap.platform === "string" ? (optionMap.platform as NodeJS.Platform) : process.platform;
+  const exact = commandLine.split("\0").filter((token) => token.length > 0);
+  if (platform === "win32") {
+    // CIM quotes paths with spaces; the exact argv form is NUL-delimited.
+    const argv = exact.length >= 3 ? exact : parseWindowsCommandLine(commandLine);
+    return argvLooksLikeSimmeshDaemon(argv, { isCliPath, execPath });
+  }
+  if (exact.length >= 3 && argvLooksLikeSimmeshDaemon(exact, { isCliPath, execPath })) return true;
+  return psCommandLineMatches(commandLine, isCliPath, execPath);
+}
+
+/** Run `file` with `args` and return its trimmed output, or null when it fails or prints nothing. */
+function execFileLine(file: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(file, args, { timeout: 2000, windowsHide: true }, (error, stdout) => {
+        const line = String(stdout ?? "").trim();
+        resolve(error || !line ? null : line);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Read the command line of `pid` for `matchesSimmeshDaemonCommandLine`, or
+ * null when it cannot be read.
+ *
+ * - Linux: `/proc/<pid>/cmdline`, a NUL-delimited argv (handles spaces).
+ * - macOS and other Unix: `ps -p <pid> -o command=`, which joins argv with spaces.
+ * - Windows: `Win32_Process.CommandLine` through PowerShell and CIM.
+ */
+async function readProcessCommandLine(pid: number): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return null;
+  if (process.platform === "linux") {
+    try {
+      const raw = await readFile(`/proc/${pid}/cmdline`, "utf8");
+      const argv = raw.split("\0").filter((part) => part.length > 0);
+      return argv.length > 0 ? argv.join("\0") : null;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "win32") {
+    const script = "(Get-CimInstance Win32_Process -Filter 'ProcessId=" + pid + "').CommandLine";
+    return execFileLine("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
+  }
+  return execFileLine("ps", ["-p", String(pid), "-o", "command="]);
+}
+
+/**
  * True when `pid` is a node process running this package's CLI as `daemon`.
  * Used before signalling a PID from daemon.json when the daemon cannot be asked.
+ *
+ * Fails closed: an invalid or own PID, a missing process, an unreadable command
+ * line, or, on Windows, a PowerShell/CIM failure or empty output all return
+ * false, so a caller never signals a process it could not identify.
  */
 export async function looksLikeSimmeshDaemon(pid: number): Promise<boolean> {
-  const argv = await readProcessArgv(pid);
-  if (!argv) return false;
-  const exe = path.basename(argv[0] ?? "").toLowerCase();
-  if (!/^node(js)?(\.exe)?$/.test(exe) && argv[0] !== process.execPath) return false;
-  const cliIndex = argv.findIndex((arg, index) => index > 0 && isOurCliPath(arg));
-  return cliIndex > 0 && argv.slice(cliIndex + 1).includes("daemon");
+  const commandLine = await readProcessCommandLine(pid);
+  if (!commandLine) return false;
+  return matchesSimmeshDaemonCommandLine(commandLine);
 }
 
 function processAlive(pid: number): boolean {

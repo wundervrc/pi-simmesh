@@ -119,17 +119,28 @@ function isInsideUploads(value: string, uploadsDir: string): boolean {
 
 export const REMOTE_SESSION_PREFIX = "remote-";
 
+/** Control characters and leading "-" would let a session name behave as an option. */
+function isUnsafeField(value: string): boolean {
+  return /[\u0000-\u001f\u007f]/.test(value) || value.trim().startsWith("-");
+}
+
 /**
  * agent-device session names are global on this host. Remote callers get
  * their own namespace so they cannot drive or close a session the local user
  * opened (including the unnamed default one). Idempotent, so a name echoed
  * back by open can be passed again unchanged.
+ *
+ * Call checkRemoteExecPolicy first: it rejects a session with control
+ * characters or a leading "-" (400) before this trims and rewrites the name.
+ * A non-string session is treated as absent rather than trusted.
  */
 export function scopeRemoteSession(request: ExecRequest): void {
+  // Trim once and rewrite the request, so the value runAgentDeviceCommand sees
+  // is exactly the value validated here.
   const name = typeof request.session === "string" ? request.session.trim() : "";
   if (!name) request.session = "remote";
-  else if (name !== "remote" && !name.startsWith(REMOTE_SESSION_PREFIX)) request.session = `${REMOTE_SESSION_PREFIX}${name}`;
-  else request.session = name;
+  else if (name === "remote" || name.startsWith(REMOTE_SESSION_PREFIX)) request.session = name;
+  else request.session = `${REMOTE_SESSION_PREFIX}${name}`;
 }
 
 /**
@@ -171,7 +182,11 @@ export function checkRemoteExecPolicy(request: ExecRequest, uploadsDir: string):
     const value = request[field];
     if (value === undefined) continue;
     if (typeof value !== "string") return { status: 400, message: `${field} must be a string` };
-    if (value.startsWith("-")) return { status: 400, message: `${field} must not start with "-"` };
+    // Check the trimmed value, the one scopeRemoteSession and the driver use,
+    // so leading whitespace cannot smuggle a flag or a control character past.
+    if (isUnsafeField(value)) {
+      return { status: 400, message: `${field} must not contain control characters or start with "-"` };
+    }
   }
 
   if (request.args !== undefined) {
@@ -225,16 +240,42 @@ function artifactPlatform(file: string): DevicePlatform | null {
   return null;
 }
 
+/** "Pixel_10_Pro" would boot this device; nothing hidden behind a flag may. */
+function isBootTargetArg(arg: string): boolean {
+  const value = arg.trim();
+  if (!value || value.startsWith("-")) return false;
+  // "avd:NAME" is an AVD reference, not a URL scheme; strip it before checking.
+  const target = stripAvdPrefix(value);
+  if (!target || target.startsWith("-")) return false;
+  // A URL scheme is never an AVD or simulator name.
+  return urlScheme(target) === null;
+}
+
+/**
+ * The boot target: the device field, or, for `boot` without one, the first
+ * positional argument (`boot Pixel_10_Pro` / `boot avd:TV_6_0`). Trimmed,
+ * "avd:" stripped, control characters removed.
+ */
+function bootTarget(request: ExecRequest): string {
+  const device = typeof request.device === "string" ? normalizeArg(request.device) : "";
+  if (device) return stripAvdPrefix(device);
+  const command = typeof request.command === "string" ? request.command.trim().toLowerCase() : "";
+  if (command !== "boot" || !Array.isArray(request.args)) return "";
+  const positional = request.args.find((arg) => typeof arg === "string" && isBootTargetArg(arg));
+  return positional ? stripAvdPrefix(normalizeArg(positional)) : "";
+}
+
 /**
  * Remote callers must name a simulator or emulator platform. When the platform
- * is missing, fill it in from a listed simulator/emulator device (or from the
- * uploaded install artifact) so agent-device never falls back to the host
- * desktop. Run after checkRemoteExecPolicy; it sets request.platform on success.
+ * is missing, fill it in from a listed simulator/emulator device (`device`,
+ * or the first positional argument of `boot`) or from the uploaded install
+ * artifact, so agent-device never falls back to the host desktop. Run after
+ * checkRemoteExecPolicy; it sets request.platform on success.
  */
 export function resolveRemotePlatform(request: ExecRequest, devices: readonly DeviceInfo[]): ExecPolicyIssue | null {
   if (request.platform !== undefined) return null;
 
-  const target = typeof request.device === "string" ? stripAvdPrefix(request.device) : "";
+  const target = bootTarget(request);
   if (target) {
     const match = devices.find(
       (device) =>
@@ -247,6 +288,7 @@ export function resolveRemotePlatform(request: ExecRequest, devices: readonly De
       return null;
     }
   } else if (typeof request.command === "string" && request.command.trim().toLowerCase() === "install") {
+    // A quoted flag is already rejected, so skip any flag when it is the first positional.
     const artifact = request.artifactPath ?? request.args?.find((arg) => !arg.startsWith("-"));
     const platform = typeof artifact === "string" ? artifactPlatform(artifact) : null;
     if (platform) {

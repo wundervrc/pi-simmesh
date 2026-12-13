@@ -19,6 +19,7 @@ import {
   stripAgentDeviceArgs,
   unsafeZipEntry
 } from "../src/device-driver.js";
+import { matchesSimmeshDaemonCommandLine, parseWindowsCommandLine } from "../src/daemon.js";
 import { formatDoctorReport } from "../src/doctor.js";
 import {
   checkRemoteExecPolicy,
@@ -350,7 +351,11 @@ test("remote exec policy confines commands, flags and artifacts", async (t) => {
   );
   assert.match(
     checkRemoteExecPolicy({ command: "open", device: "--device" }, uploads)?.message ?? "",
-    /must not start with/
+    /start with "-"/
+  );
+  assert.match(
+    checkRemoteExecPolicy({ command: "open", session: "-closed" }, uploads)?.message ?? "",
+    /start with "-"/
   );
   assert.match(
     checkRemoteExecPolicy({ command: "press", args: ["--force"] }, uploads)?.message ?? "",
@@ -504,6 +509,12 @@ test("remote platform must resolve to a simulator or emulator", () => {
   assert.equal((resolved({ command: "install", artifactPath: "/up/a.apk" }) as ExecRequest).platform, "android");
   assert.equal((resolved({ command: "install", args: ["/up/a.app.zip"] }) as ExecRequest).platform, "ios");
   assert.equal((resolved({ command: "open", platform: "ios" }) as ExecRequest).platform, "ios");
+  // boot without a platform or device takes its target from the first positional argument.
+  assert.equal((resolved({ command: "boot", args: ["Pixel_10"] }) as ExecRequest).platform, "android");
+  assert.equal((resolved({ command: "boot", args: ["avd:Android_TV", "--cold"] }) as ExecRequest).platform, "android-tv");
+  assert.equal((resolved({ command: "boot", args: ["  Android_TV  "] }) as ExecRequest).platform, "android-tv");
+  assert.equal((resolved({ command: "boot", args: ["iPhone 17"] }) as ExecRequest).platform, "ios");
+  assert.equal((resolved({ command: "boot", args: [], device: "" }) as ExecRequest).platform, undefined);
 
   for (const request of [
     { command: "screenshot" },
@@ -531,4 +542,140 @@ test("remote session names are scoped away from local sessions", () => {
   // Names already in the remote namespace (e.g. echoed back by open) stay put.
   assert.equal(scoped("remote"), "remote");
   assert.equal(scoped("remote-my-app"), "remote-my-app");
+});
+
+test("ps command lines match the daemon even with spaces in node and package paths", () => {
+  const nodeWithSpaces = "/opt/My Node/bin/node";
+  const packageRoot = "/Users/dev/My Projects/pi-simmesh";
+  const isOurPackageCli = (candidate: string) => {
+    const relative = candidate.slice(packageRoot.length);
+    return candidate.startsWith(packageRoot + "/") && (relative === "/dist/cli.js" || relative === "/src/cli.ts");
+  };
+  const matches = (commandLine: string, execPath = nodeWithSpaces) =>
+    matchesSimmeshDaemonCommandLine(commandLine, { isCliPath: isOurPackageCli, execPath });
+
+  // Unix ps output joins argv with spaces; both paths contain spaces.
+  const standard = `${nodeWithSpaces} ${packageRoot}/dist/cli.js daemon`;
+  assert.equal(matches(standard), true);
+  assert.equal(matches(standard + " --port 4370"), true);
+  assert.equal(matches(`${nodeWithSpaces}  ${packageRoot}/dist/cli.js   daemon`), true);
+  // The TypeScript entry point launched through the loader.
+  assert.equal(matches(`${nodeWithSpaces} --import tsx ${packageRoot}/src/cli.ts daemon`), true);
+  // The running execPath is trusted even when it does not end in "node".
+  assert.equal(matches(standard, "/opt/My Node/bin/nodedev"), true);
+  // A short node token still works when no spaces are involved.
+  const isTmpPackageCli = (candidate: string) =>
+    candidate.startsWith("/tmp/pi-simmesh/") && candidate.endsWith("/dist/cli.js");
+  assert.equal(
+    matchesSimmeshDaemonCommandLine("/usr/local/bin/node /tmp/pi-simmesh/dist/cli.js daemon", {
+      isCliPath: isTmpPackageCli,
+      execPath: "/usr/local/bin/node"
+    }),
+    true
+  );
+
+  // Wrong package: the CLI belongs to another project directory. The package
+  // root is not the CLI path, so isOurPackageCli must reject it itself.
+  const wrongPackageRoot = "/Users/dev/Other Project";
+  const otherProjectCli = `${wrongPackageRoot}/dist/cli.js`;
+  assert.equal(isOurPackageCli(wrongPackageRoot), false);
+  assert.equal(isOurPackageCli(`${packageRoot}/dist/cli.js`), true);
+  assert.equal(isOurPackageCli(otherProjectCli), false);
+  assert.equal(
+    matchesSimmeshDaemonCommandLine(`${nodeWithSpaces} /Users/dev/Other Project/dist/cli.js daemon`, {
+      isCliPath: isOurPackageCli,
+      execPath: nodeWithSpaces
+    }),
+    false
+  );
+  // Missing the daemon argument.
+  assert.equal(matches(`${nodeWithSpaces} ${packageRoot}/dist/cli.js`), false);
+  assert.equal(matches(`${nodeWithSpaces} ${packageRoot}/dist/cli.js serve`), false);
+  assert.equal(matches(`${nodeWithSpaces} ${packageRoot}/dist/cli.js daemon-extra`), false);
+  assert.equal(matches(`${nodeWithSpaces} ${packageRoot}/dist/cli.js --daemon daemonize`), false);
+  // Not a node executable.
+  assert.equal(matches(`/usr/bin/python3 ${packageRoot}/dist/cli.js daemon`), false);
+  assert.equal(matches(`nodefake ${packageRoot}/dist/cli.js daemon`), false);
+  assert.equal(matches(`notnode ${packageRoot}/dist/cli.js daemon`), false);
+  assert.equal(matches(""), false);
+  // The NUL-delimited shape used for exact argv (Linux /proc) matches too.
+  assert.equal(
+    matchesSimmeshDaemonCommandLine([nodeWithSpaces, `${packageRoot}/dist/cli.js`, "daemon", "--port", "4370"].join("\0"), {
+      isCliPath: isOurPackageCli,
+      execPath: nodeWithSpaces
+    }),
+    true
+  );
+});
+
+test("Windows command lines are parsed around quoted paths with spaces", () => {
+  const commandLine = '"C:\\Program Files\\nodejs\\node.exe" "C:\\My Projects\\pi-simmesh\\dist\\cli.js" daemon';
+  assert.deepEqual(parseWindowsCommandLine(commandLine), [
+    "C:\\Program Files\\nodejs\\node.exe",
+    "C:\\My Projects\\pi-simmesh\\dist\\cli.js",
+    "daemon"
+  ]);
+  // Quoted and bare tokens mix, runs of spaces and tabs collapse.
+  assert.deepEqual(parseWindowsCommandLine('-a "b c"  d\t"e f"'), ["-a", "b c", "d", "e f"]);
+  assert.deepEqual(parseWindowsCommandLine(""), []);
+  assert.deepEqual(parseWindowsCommandLine("   "), []);
+  // A quoted backslash before the closing quote must not escape it.
+  assert.deepEqual(parseWindowsCommandLine('"C:\\dir\\" next'), ["C:\\dir\\", "next"]);
+  // Empty arguments survive, since CommandLineToArgvW keeps them.
+  assert.deepEqual(parseWindowsCommandLine('node.exe "" daemon'), ["node.exe", "", "daemon"]);
+});
+test("remote exec policy rejects leading-whitespace flags and control characters", async (t) => {
+  const uploads = await mkdtemp(path.join(tmpdir(), "pi-simmesh-policy-trim-"));
+  t.after(async () => {
+    await rm(uploads, { recursive: true, force: true });
+  });
+
+  for (const field of ["session", "device"] as const) {
+    for (const value of ["  -bad", "\t-bad", "\u0000-bad", " -i", "bad\u0000name", "\u007f"]) {
+      const issue = checkRemoteExecPolicy({ command: "screenshot", platform: "ios", [field]: value }, uploads);
+      assert.equal(issue?.status, 400, `${field}=${JSON.stringify(value)}`);
+    }
+    // Surrounding whitespace around a harmless name is fine.
+    assert.equal(checkRemoteExecPolicy({ command: "snapshot", platform: "ios", [field]: " my-device " }, uploads), null);
+  }
+
+  // scopeRemoteSession only ever sees a validated name, so it must never prefix a flag.
+  const request: ExecRequest = { command: "snapshot", session: "  -bad" };
+  const issue = checkRemoteExecPolicy(request, uploads);
+  assert.equal(issue?.status, 400);
+  scopeRemoteSession(request);
+  assert.equal(request.session, "remote--bad");
+
+  const scoped: ExecRequest = { command: "snapshot", session: "  my-app  " };
+  assert.equal(checkRemoteExecPolicy(scoped, uploads), null);
+  scopeRemoteSession(scoped);
+  assert.equal(scoped.session, "remote-my-app");
+});
+
+test("remote platform resolves from boot arguments without an explicit platform", () => {
+  const devices: DeviceInfo[] = [
+    { id: "00008030-001A2B3C4D5E6F70", name: "iPhone 17", platform: "ios", state: "shutdown", isEmulator: true },
+    { id: "avd:Pixel_10_Pro", name: "Pixel_10_Pro", platform: "android", state: "available", isEmulator: true, avdName: "Pixel_10_Pro" },
+    { id: "avd:TV_6_0", name: "TV_6_0", platform: "android-tv", state: "available", isEmulator: true, avdName: "TV_6_0" },
+    { id: "tvos-001A", name: "Apple TV", platform: "tvos", state: "shutdown", isEmulator: true }
+  ];
+  const resolved = (request: ExecRequest): ExecRequest | string => {
+    const issue = resolveRemotePlatform(request, devices);
+    return issue ? issue.message : request;
+  };
+
+  assert.equal((resolved({ command: "boot", args: ["Pixel_10_Pro"] }) as ExecRequest).platform, "android");
+  assert.equal((resolved({ command: "boot", args: ["avd:TV_6_0"] }) as ExecRequest).platform, "android-tv");
+  assert.equal((resolved({ command: "boot", args: ["Apple TV"] }) as ExecRequest).platform, "tvos");
+  assert.equal((resolved({ command: "boot", args: ["-i", "00008030-001A2B3C4D5E6F70"] }) as ExecRequest).platform, "ios");
+  // A device field still wins and an explicit platform is never overridden.
+  assert.equal((resolved({ command: "boot", device: "TV_6_0", args: ["Pixel_10_Pro"] }) as ExecRequest).platform, "android-tv");
+  assert.equal((resolved({ command: "boot", platform: "ios", args: ["Pixel_10_Pro"] }) as ExecRequest).platform, "ios");
+  // Only boot reads its target from args.
+  assert.match(String(resolved({ command: "snapshot", args: ["Pixel_10_Pro"] })), /platform is required/);
+  // Unknown AVDs and URLs keep being rejected.
+  for (const args of [["Ghost_Device"], ["avd:Unknown"], ["https://example.com/a"], []]) {
+    const issue = resolved({ command: "boot", args });
+    assert.match(String(issue), /platform is required for remote callers/, JSON.stringify(args));
+  }
 });

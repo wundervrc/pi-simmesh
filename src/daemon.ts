@@ -951,10 +951,11 @@ export class SimmeshDaemon {
           res.setHeader("WWW-Authenticate", 'Bearer realm="pi-simmesh"');
         }
         if (error.status === 413) {
-          res.setHeader("Connection", "close");
-          // Drain unread body bytes before closing. On Windows, closing a socket
-          // with pending receive data triggers a TCP RST that can discard the
-          // 413 response already written (client sees ECONNRESET).
+          // Discard unread body bytes without buffering them in RAM. Do not set
+          // "Connection: close": when !req.complete, Node's resOnFinish calls
+          // socket.destroy(), which sends a TCP RST on Windows and throws away
+          // the 413 response before the client reads it (write ECONNABORTED).
+          // Letting Node keep the connection alive flushes the response cleanly.
           req.resume();
         }
         sendJson(res, error.status, { ok: false, error: error.message });

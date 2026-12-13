@@ -140,8 +140,9 @@ interface PostRawJsonOptions {
  * POST a raw JSON body with node:http and resolve with the response as soon as
  * the server sends it.
  *
- * The server rejects oversized bodies with 413 + Connection: close, often
- * before (or while) the body is still being written. Blasting a multi-megabyte
+ * The server rejects oversized bodies with 413 and keeps the connection open
+ * (no "Connection: close"), often before (or while) the body is still being
+ * written. Blasting a multi-megabyte
  * body with a single `req.end(body)` makes Windows and macOS reset the socket
  * mid-write (read/write ECONNRESET, which can swallow the 413), so the body is
  * streamed in small chunks and writing stops immediately once the response (or

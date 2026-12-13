@@ -10,7 +10,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { SimmeshClient } from "../src/client.js";
 import { addPeer, loadConfig, saveConfig } from "../src/config.js";
-import { readDaemonState, SimmeshDaemon, stopLocalDaemon, writeDaemonState } from "../src/daemon.js";
+import {
+  readDaemonState,
+  setDeviceDiscovery,
+  SimmeshDaemon,
+  stopLocalDaemon,
+  writeDaemonState
+} from "../src/daemon.js";
 import type { DeviceInfo, NodeInfo, SecuritySettings, SourceClass } from "../src/types.js";
 import { getPackageVersion } from "../src/version.js";
 
@@ -28,12 +34,20 @@ interface Harness {
 interface HarnessOptions {
   settings?: Partial<SecuritySettings>;
   classify?: (reqUrl: string) => SourceClass;
+  /** Devices discovery reports; defaults to none so tests never shell out to simctl/adb. */
+  devices?: DeviceInfo[];
 }
 
 async function createHarness(t: TestContext, options: HarnessOptions = {}): Promise<Harness> {
   const dir = await mkdtemp(path.join(tmpdir(), "pi-simmesh-test-"));
   const previousHome = process.env.SIMMESH_HOME;
   process.env.SIMMESH_HOME = dir;
+
+  // Host discovery (simctl, adb, emulator) can take 15-20s on cold CI runners;
+  // daemon HTTP, pairing and aggregation tests do not need it.
+  const devices = options.devices ?? [];
+  setDeviceDiscovery(async () => devices);
+  t.after(() => setDeviceDiscovery(null));
 
   const config = await loadConfig();
   await saveConfig(config);
@@ -107,54 +121,129 @@ async function request(
   return { status: response.status, body, text };
 }
 
+const WRITE_CHUNK_BYTES = 64 * 1024;
+
+interface PostRawJsonOptions {
+  headers?: Record<string, string>;
+  /**
+   * Send `Content-Length: <declaredLength>` instead of chunked framing. The
+   * client writes only the headers, waits for the server's verdict, and streams
+   * the body only after `100 Continue`, so a body rejected up front on its
+   * declared length never hits the wire.
+   */
+  declaredLength?: number;
+  /** Maximum time to wait for `100 Continue` before an interim failure is reported. */
+  continueTimeoutMs?: number;
+}
+
 /**
  * POST a raw JSON body with node:http and resolve with the response as soon as
- * the server sends it. fetch (undici) can surface ECONNRESET as "fetch failed"
- * when the server answers 413 + Connection: close before the whole body was
- * streamed, so write-side errors after the response are ignored here.
+ * the server sends it.
+ *
+ * The server rejects oversized bodies with 413 + Connection: close, often
+ * before (or while) the body is still being written. Blasting a multi-megabyte
+ * body with a single `req.end(body)` makes Windows and macOS reset the socket
+ * mid-write (read/write ECONNRESET, which can swallow the 413), so the body is
+ * streamed in small chunks and writing stops immediately once the response (or
+ * a write-side teardown) arrives. Write-side errors after that point are
+ * ignored; the response is what the test asserts on.
  */
 function postRawJson(
   url: string,
   body: string,
-  headers: Record<string, string> = {}
+  options: PostRawJsonOptions = {}
 ): Promise<{ status: number; body: unknown }> {
+  const payload = Buffer.from(body, "utf8");
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     let responded = false;
-    const req = httpRequest(
-      target,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body), ...headers }
-      },
-      (res) => {
-        responded = true;
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          let parsed: unknown = undefined;
-          if (text.trim()) {
-            try {
-              parsed = JSON.parse(text);
-            } catch {
-              parsed = text;
-            }
+    let finished = false;
+    let sent = 0;
+    let pumping = false;
+
+    const settle = (settleWith: () => void): void => {
+      if (finished) return;
+      finished = true;
+      settleWith();
+    };
+
+    const headers: Record<string, string | number> = {
+      "Content-Type": "application/json",
+      ...options.headers
+    };
+    if (options.declaredLength !== undefined) {
+      headers["Content-Length"] = options.declaredLength;
+      headers.Expect = "100-continue";
+    } else {
+      headers["Transfer-Encoding"] = "chunked";
+    }
+
+    const req = httpRequest(target, { method: "POST", headers }, (res) => {
+      responded = true;
+      // The server has answered; never keep uploading into a closing socket.
+      req.destroy();
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let parsed: unknown = undefined;
+        if (text.trim()) {
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            parsed = text;
           }
-          resolve({ status: res.statusCode ?? 0, body: parsed });
-        });
-        res.on("error", (error) => {
-          if (responded && isIgnorableWriteError(error)) return;
-          reject(error);
-        });
-      }
-    );
+        }
+        settle(() => resolve({ status: res.statusCode ?? 0, body: parsed }));
+      });
+      res.on("error", (error) => {
+        if (responded && isIgnorableWriteError(error)) return;
+        settle(() => reject(error));
+      });
+    });
+
     req.on("error", (error) => {
       // The server refused the rest of the upload after answering; the response counts.
       if (responded && isIgnorableWriteError(error)) return;
-      reject(error);
+      settle(() => reject(error));
     });
-    req.end(body);
+
+    const writeNext = (): void => {
+      if (pumping || finished || responded) return;
+      pumping = true;
+      while (sent < payload.length) {
+        const chunk = payload.subarray(sent, Math.min(sent + WRITE_CHUNK_BYTES, payload.length));
+        sent += chunk.length;
+        if (!req.write(chunk)) {
+          pumping = false;
+          req.once("drain", writeNext);
+          return;
+        }
+      }
+      pumping = false;
+      req.end();
+    };
+
+    if (options.declaredLength !== undefined) {
+      // Headers only: the 100-continue decision (or the final response) decides
+      // whether the body is ever written.
+      req.flushHeaders();
+      const timer = setTimeout(() => {
+        if (responded || finished) return;
+        settle(() => reject(new Error("server never answered an Expect: 100-continue request")));
+        req.destroy();
+      }, options.continueTimeoutMs ?? 15_000);
+      timer.unref();
+      req.on("response", () => clearTimeout(timer));
+      req.on("error", () => clearTimeout(timer));
+      req.on("continue", () => {
+        clearTimeout(timer);
+        writeNext();
+      });
+      return;
+    }
+
+    writeNext();
   });
 }
 
@@ -1003,26 +1092,39 @@ test("oversized JSON bodies get 413 before they are buffered", async (t) => {
   const paired = await request(harness.url("/api/v1/pair"), { body: { peerName: "big-body" } });
   const token = String(asRecord(paired.body).token);
 
-  const exec = await postRawJson(
-    harness.url("/api/v1/exec"),
-    JSON.stringify({ command: "type", platform: "ios", args: ["x".repeat(3 * 1024 * 1024)] }),
-    { Authorization: `Bearer ${token}` }
-  );
-  assert.equal(exec.status, 413);
+  const strategy = { headers: { Authorization: `Bearer ${token}` } };
+  const bodies = [
+    [
+      harness.url("/api/v1/exec"),
+      JSON.stringify({ command: "type", platform: "ios", args: ["x".repeat(3 * 1024 * 1024)] })
+    ],
+    [
+      harness.url("/api/v1/upload"),
+      JSON.stringify({ filename: "big.apk", dataBase64: "A".repeat(17 * 1024 * 1024) })
+    ]
+  ] as const;
+  const oversizedMcp = JSON.stringify({ ...initializePayload, padding: "x".repeat(3 * 1024 * 1024) });
 
-  const upload = await postRawJson(
-    harness.url("/api/v1/upload"),
-    JSON.stringify({ filename: "big.apk", dataBase64: "A".repeat(17 * 1024 * 1024) }),
-    { Authorization: `Bearer ${token}` }
-  );
-  assert.equal(upload.status, 413);
+  // (a) A declared Content-Length over the limit is rejected before any body is read.
+  for (const [url, body] of bodies) {
+    const declared = await postRawJson(url, body, { ...strategy, declaredLength: Buffer.byteLength(body) });
+    assert.equal(declared.status, 413, `${url} (Content-Length)`);
+  }
+  const declaredMcp = await postRawJson(`http://127.0.0.1:${harness.port}/mcp`, oversizedMcp, {
+    declaredLength: Buffer.byteLength(oversizedMcp),
+    headers: { Accept: "application/json, text/event-stream" }
+  });
+  assert.equal(declaredMcp.status, 413);
 
-  const mcp = await postRawJson(
-    `http://127.0.0.1:${harness.port}/mcp`,
-    JSON.stringify({ ...initializePayload, padding: "x".repeat(3 * 1024 * 1024) }),
-    { Accept: "application/json, text/event-stream" }
-  );
-  assert.equal(mcp.status, 413);
+  // (b) A chunked body without a declared length is rejected once it exceeds the limit, before buffering.
+  for (const [url, body] of bodies) {
+    const chunked = await postRawJson(url, body, strategy);
+    assert.equal(chunked.status, 413, `${url} (chunked)`);
+  }
+  const chunkedMcp = await postRawJson(`http://127.0.0.1:${harness.port}/mcp`, oversizedMcp, {
+    headers: { Accept: "application/json, text/event-stream" }
+  });
+  assert.equal(chunkedMcp.status, 413);
 
   const small = await request(harness.url("/api/v1/upload"), {
     body: { filename: "small.apk", dataBase64: Buffer.from("apk").toString("base64") },

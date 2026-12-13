@@ -784,25 +784,92 @@ export class SimmeshDaemon {
     }
   }
 
-  private async readJson(req: http.IncomingMessage, limit: number): Promise<unknown> {
+  /**
+   * Read and parse a JSON request body.
+   *
+   * This deliberately uses explicit stream listeners instead of
+   * `for await (const chunk of req)`. Throwing out of the async iterator calls
+   * its `return()`, which destroys the IncomingMessage and the underlying TCP
+   * socket; on Windows that sends a RST before the client can read the 413
+   * response (write ECONNRESET). Draining with `req.resume()` keeps the socket
+   * alive so the response flushes cleanly.
+   */
+  private readJson(req: http.IncomingMessage, limit: number): Promise<unknown> {
     const declared = Number(req.headers["content-length"]);
-    if (Number.isFinite(declared) && declared > limit) throw new HttpError(413, "Request body is too large");
-    const chunks: Buffer[] = [];
-    let total = 0;
-    for await (const chunk of req) {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string);
-      total += buffer.length;
-      if (total > limit) throw new HttpError(413, "Request body is too large");
-      chunks.push(buffer);
+    if (Number.isFinite(declared) && declared > limit) {
+      // Nothing was read yet; handle() resumes the request so the unread bytes
+      // drain without being buffered in RAM.
+      return Promise.reject(new HttpError(413, "Request body is too large"));
     }
-    if (chunks.length === 0) return undefined;
-    const text = Buffer.concat(chunks).toString("utf8").trim();
-    if (!text) return undefined;
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new HttpError(400, "Request body is not valid JSON");
-    }
+    return new Promise<unknown>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let settled = false;
+
+      const cleanup = (): void => {
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onError);
+        req.off("aborted", onAborted);
+      };
+      const fail = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+
+      const onData = (chunk: Buffer | string): void => {
+        if (settled) return;
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buffer.length;
+        if (total > limit) {
+          chunks.length = 0;
+          settled = true;
+          cleanup();
+          // Discard the rest of the body without buffering or destroying the
+          // socket, then let handle() write the 413 on the live connection.
+          req.resume();
+          reject(new HttpError(413, "Request body is too large"));
+          return;
+        }
+        chunks.push(buffer);
+      };
+
+      const onEnd = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (chunks.length === 0) {
+          resolve(undefined);
+          return;
+        }
+        const text = Buffer.concat(chunks).toString("utf8").trim();
+        chunks.length = 0;
+        if (!text) {
+          resolve(undefined);
+          return;
+        }
+        try {
+          resolve(JSON.parse(text));
+        } catch {
+          reject(new HttpError(400, "Request body is not valid JSON"));
+        }
+      };
+
+      const onError = (error: Error): void => {
+        fail(error);
+      };
+
+      const onAborted = (): void => {
+        fail(new HttpError(400, "Request body was aborted"));
+      };
+
+      req.on("data", onData);
+      req.on("end", onEnd);
+      req.on("error", onError);
+      req.on("aborted", onAborted);
+    });
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
